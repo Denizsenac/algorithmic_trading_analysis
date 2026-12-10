@@ -85,7 +85,7 @@ algorithmic_trading_analysis/
 ├── main.py                # Command-line interface for headless quantitative execution
 ├── Backtester.py          # Trade simulator with ATR Trailing Stop, Win Rate, and Max Drawdown
 ├── strategy_engine.py     # Hybrid signal generator (Dual-EMA, SMA20, RSI, Sentiment)
-├── predictor.py           # Machine learning return engine with Sentiment Guard & Ridge regression
+├── predictor.py           # XGBoost/Ridge return prediction and walk-forward validation
 ├── data_processor.py      # Technical indicator calculation, feature engineering & data alignment
 ├── data_fetcher.py        # Asynchronous market data fetcher with SSL self-healing
 ├── news_fetcher.py        # Dual-engine financial news scraper (Yahoo Finance + Google News RSS)
@@ -154,7 +154,7 @@ python test_project.py
 ## 🗺️ Development Roadmap
 
 - [x] **Step 1: Web Interface & Dashboard (Streamlit):** Multi-layered fintech UI, dynamic Plotly charts, customizable risk parameters, and SPK-compliant disclaimer. *(Completed)*
-- [ ] **Step 2: Advanced ML Engine (XGBoost):** Upgrade linear/ridge estimators to gradient-boosted trees (`XGBRegressor`) with hyperparameter tuning, feature importance breakdown, and directional hit-rate optimization. *(In Progress)*
+- [x] **Step 2: Advanced ML Engine (XGBoost):** Conservative gradient-boosted trees, Ridge fallback, chronological walk-forward metrics, and model-specific feature importance. Small data sets continue with Ridge.
 - [ ] **Step 3: Neural Sentiment & RAG (LLM):** Replace lexicon-based VADER scoring with a local vector database and Large Language Model (RAG) assessing nuanced geopolitical and market impact.
 - [ ] **Step 4: Cloud Deployment & Alerts:** One-click deployment to Streamlit Community Cloud / Railway and instant signal delivery via Telegram webhook bots.
 

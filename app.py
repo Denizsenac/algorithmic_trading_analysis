@@ -701,13 +701,22 @@ with tab_bt:
 
 with tab_ai:
     st.markdown("##### 🔍 Model Hangi Göstergelere Ağırlık Verdi?")
+    st.caption(f"Kullanılan model: {predictor.model_type or 'Model çalıştırılmadı'}. Özellik önemleri nedensellik göstermez.")
+    if predictor.validation_metrics:
+        vm = predictor.validation_metrics
+        st.caption(
+            f"Zaman sıralı walk-forward doğrulama · {vm['samples']} tahmin · "
+            f"MAE %{vm['mae'] * 100:.3f} · RMSE %{vm['rmse'] * 100:.3f} · "
+            f"Yön doğruluğu %{vm['directional_accuracy'] * 100:.1f}"
+        )
     if predictor.feature_importance:
-        fdf = pd.DataFrame(list(predictor.feature_importance.items()), columns=['Öznitelik', 'Model Ağırlığı'])
-        fdf = fdf.sort_values(by='Model Ağırlığı', ascending=True)
+        importance_label = 'XGBoost Gain Önemi' if predictor.model_type == 'XGBoost' else 'Ridge Katsayısı'
+        fdf = pd.DataFrame(list(predictor.feature_importance.items()), columns=['Öznitelik', importance_label])
+        fdf = fdf.sort_values(by=importance_label, ascending=True)
 
         fig_b = px.bar(
-            fdf, x='Model Ağırlığı', y='Öznitelik', orientation='h',
-            color='Model Ağırlığı', color_continuous_scale='RdYlGn'
+            fdf, x=importance_label, y='Öznitelik', orientation='h',
+            color=importance_label, color_continuous_scale='RdYlGn'
         )
         fig_b.update_layout(height=350, template="plotly_dark", margin=dict(l=10, r=10, t=20, b=10))
         st.plotly_chart(fig_b, use_container_width=True)

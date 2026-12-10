@@ -101,6 +101,11 @@ async def main():
     print(f"\n--- MACHINE LEARNING PREDICTION FOR {target_ticker} ---")
     ai_predictor = PricePredictor(strategy_results)
     predicted_price, target_date = ai_predictor.train_and_predict()
+    print(f"Model: {ai_predictor.model_type}")
+    if ai_predictor.validation_metrics:
+        vm = ai_predictor.validation_metrics
+        print(f"Walk-forward ({vm['samples']} tahmin): MAE=%{vm['mae'] * 100:.3f}, "
+              f"RMSE=%{vm['rmse'] * 100:.3f}, yön isabeti=%{vm['directional_accuracy'] * 100:.1f}")
 
     last_actual_date = strategy_results.index[-1]
     last_actual_price = strategy_results.iloc[-1]['Close']
@@ -113,11 +118,11 @@ async def main():
     # 1. ÖNCE GEÇMİŞİ SORGULA: hedef günün GERÇEK kapanışıyla ve yön doğruluğuyla karşılaştırılır
     ai_predictor.evaluate_past_predictions(target_ticker, strategy_results)
 
-    # Model Öznitelik Ağırlıkları (Feature Coefficients)
+    # Model özellik katkıları (Ridge katsayıları veya XGBoost önemleri)
     if ai_predictor.feature_importance:
-        print("\nModel Öznitelik Katkıları (Features Coefficients on Expected Return):")
-        for feat, coef in ai_predictor.feature_importance.items():
-            print(f"  • {feat:16}: {coef:+.5f}")
+        print(f"\nModel Öznitelik Katkıları ({ai_predictor.model_type}):")
+        for feat, importance in ai_predictor.feature_importance.items():
+            print(f"  • {feat:16}: {importance:+.5f}")
 
     # 2. SONRA SIRADAKİ TAHMİNİ GÖSTER
     print(f"\nLast Actual Close ({last_actual_date_str}) : ${last_actual_price:,.2f}")
