@@ -60,6 +60,14 @@ async def run_benchmark(tickers):
             print(f"[{ticker}] Veri gelmedi, atlanıyor.")
             continue
 
+        first_date = pd.Timestamp(prices.index.min())
+        if first_date.tzinfo is not None:
+            first_date = first_date.tz_localize(None)
+        minimum_start = pd.Timestamp.now().normalize() - pd.DateOffset(years=5) - pd.Timedelta(days=10)
+        if first_date.normalize() > minimum_start:
+            print(f"[{ticker}] Beş yıla yakın geçmiş yok (başlangıç {first_date:%Y-%m-%d}), atlanıyor.")
+            continue
+
         # Haber verisi özellikle kullanılmıyor: ilk kıyas yalnızca fiyat/teknik özelliklerle.
         processor = DataProcessor(prices, pd.DataFrame())
         data = processor.calculate_indicators(processor.merge_data())
