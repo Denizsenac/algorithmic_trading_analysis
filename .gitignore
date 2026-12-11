@@ -7,3 +7,4 @@ predictions_log.json.bak
 predictions_log.json.tmp
 *.html
 model_benchmark_5y.csv
+model_benchmark_5y_market_features.csv

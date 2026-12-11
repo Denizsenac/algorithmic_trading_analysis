@@ -152,13 +152,13 @@ python test_project.py
 
 ## 📈 Five-Year Model Benchmark
 
-Compare Ridge and XGBoost against a zero-return reference across 30 current BIST 30 constituents and a diversified selection of 30 Nasdaq-100 stocks. This command requests five years of daily prices from Yahoo Finance and skips symbols without at least five years of history; it does not use news or NLP features. Models are trained separately per ticker in this first experiment, then compared across the larger stock universe.
+Compare Ridge and XGBoost against a zero-return reference across 30 current BIST 30 constituents and a diversified selection of 30 Nasdaq-100 stocks. This command requests five years of daily prices from Yahoo Finance and skips symbols without at least five years of history. BIST stocks receive BIST 100 daily and five-day returns; US stocks receive SPY daily and five-day returns. News/NLP remains excluded. Models are trained separately per ticker and compared across the larger stock universe.
 
 ```bash
 python benchmark_models.py
 ```
 
-Choose a smaller ticker set or a custom output path with `--tickers` and `--output`. Results are saved to `model_benchmark_5y.csv` and are excluded from Git.
+Choose a smaller ticker set or a custom output path with `--tickers` and `--output`. Results are saved to `model_benchmark_5y_market_features.csv` and are excluded from Git; the previous price-only report remains in `model_benchmark_5y.csv`.
 
 ---
 

@@ -29,6 +29,10 @@ class PricePredictor:
             "Return_1d", "Return_5d", "SMA_20_Dist", "RSI_14",
             "Sentiment_Score", "Vol_20d", "Vol_Ratio",
         ]
+        self.features.extend(
+            feature for feature in ("Market_Return_1d", "Market_Return_5d")
+            if feature in self.df.columns
+        )
         self.feature_importance = {}
         self.validation_metrics = {}
         self.best_params = {}

@@ -33,7 +33,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Beş yıllık hisse bazlı model kıyaslaması")
     parser.add_argument("--tickers", nargs="+", default=DEFAULT_TICKERS,
                         help="Kıyaslanacak semboller (varsayılan: 30 BIST 30 + 30 Nasdaq-100 hissesi)")
-    parser.add_argument("--output", default="model_benchmark_5y.csv",
+    parser.add_argument("--output", default="model_benchmark_5y_market_features.csv",
                         help="CSV sonuç dosyası")
     return parser.parse_args()
 
@@ -46,9 +46,35 @@ async def fetch_prices(ticker):
         return ticker, pd.DataFrame()
 
 
+def add_market_returns(stock_data, market_prices):
+    market = market_prices["Close"].copy()
+    market_index = pd.DatetimeIndex(market.index)
+    if market_index.tz is not None:
+        market_index = market_index.tz_localize(None)
+    market.index = market_index.normalize()
+    market = market[~market.index.duplicated(keep="last")].sort_index()
+    market_features = pd.DataFrame(index=market.index)
+    market_features["Market_Return_1d"] = market.pct_change(1)
+    market_features["Market_Return_5d"] = market.pct_change(5)
+
+    stock_index = pd.DatetimeIndex(stock_data.index)
+    if stock_index.tz is not None:
+        stock_index = stock_index.tz_localize(None)
+    stock_index = stock_index.normalize()
+    aligned = market_features.reindex(stock_index, method="ffill")
+    aligned.index = stock_data.index
+    return stock_data.join(aligned)
+
+
 async def run_benchmark(tickers):
     if XGBRegressor is None:
         raise RuntimeError("XGBoost bu Python ortamında kurulu değil. requirements.txt paketlerini yükleyin.")
+
+    # Download each market reference once, then reuse it across matching tickers.
+    _, bist_index = await fetch_prices("XU100.IS")
+    _, us_market = await fetch_prices("SPY")
+    if bist_index.empty or us_market.empty:
+        raise RuntimeError("BIST 100 (XU100.IS) veya SPY piyasa verisi alınamadı; kıyaslama durduruldu.")
 
     # Fetch sequentially to reduce Yahoo Finance throttling across symbols.
     fetched = []
@@ -72,6 +98,8 @@ async def run_benchmark(tickers):
         # Haber verisi özellikle kullanılmıyor: ilk kıyas yalnızca fiyat/teknik özelliklerle.
         processor = DataProcessor(prices, pd.DataFrame())
         data = processor.calculate_indicators(processor.merge_data())
+        market_prices = bist_index if ticker.endswith(".IS") else us_market
+        data = add_market_returns(data, market_prices)
         if data.empty:
             print(f"[{ticker}] İndikatörler için yeterli veri yok, atlanıyor.")
             continue
@@ -135,7 +163,7 @@ def main():
         return
 
     results.to_csv(args.output, index=False, encoding="utf-8-sig")
-    print("\nHisse ve model sonuçları (MAE / RMSE yüzdesel getiri puanında):")
+    print("\nPiyasa getirileri eklenmiş hisse/model sonuçları (yüzdesel getiri puanı):")
     print(results.round(3).to_string(index=False))
     model_summary = (results[results["Model"].isin(["ridge", "xgboost"])]
                      .groupby("Model")["Improvement_vs_Zero_Pct"].median()
