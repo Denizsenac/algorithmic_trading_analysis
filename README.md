@@ -154,7 +154,7 @@ python test_project.py
 ## 🗺️ Development Roadmap
 
 - [x] **Step 1: Web Interface & Dashboard (Streamlit):** Multi-layered fintech UI, dynamic Plotly charts, customizable risk parameters, and SPK-compliant disclaimer. *(Completed)*
-- [x] **Step 2: Advanced ML Engine (XGBoost):** Conservative gradient-boosted trees, Ridge fallback, chronological walk-forward metrics, and model-specific feature importance. Small data sets continue with Ridge.
+- [x] **Step 2: Advanced ML Engine (XGBoost):** Conservative gradient-boosted trees, chronological parameter selection and walk-forward metrics, Ridge fallback, and model-specific feature importance. Small data sets continue with Ridge.
 - [ ] **Step 3: Neural Sentiment & RAG (LLM):** Replace lexicon-based VADER scoring with a local vector database and Large Language Model (RAG) assessing nuanced geopolitical and market impact.
 - [ ] **Step 4: Cloud Deployment & Alerts:** One-click deployment to Streamlit Community Cloud / Railway and instant signal delivery via Telegram webhook bots.
 

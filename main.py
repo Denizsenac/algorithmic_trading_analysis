@@ -102,6 +102,8 @@ async def main():
     ai_predictor = PricePredictor(strategy_results)
     predicted_price, target_date = ai_predictor.train_and_predict()
     print(f"Model: {ai_predictor.model_type}")
+    if ai_predictor.best_params:
+        print(f"Seçilen XGBoost ayarları: {ai_predictor.best_params}")
     if ai_predictor.validation_metrics:
         vm = ai_predictor.validation_metrics
         print(f"Walk-forward ({vm['samples']} tahmin): MAE=%{vm['mae'] * 100:.3f}, "

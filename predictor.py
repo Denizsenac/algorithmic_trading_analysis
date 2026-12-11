@@ -31,6 +31,7 @@ class PricePredictor:
         ]
         self.feature_importance = {}
         self.validation_metrics = {}
+        self.best_params = {}
 
     def _prepare_features(self):
         if "Return_1d" not in self.df:
@@ -62,16 +63,48 @@ class PricePredictor:
         self.df["Target_Next_Return"] = self.df["Close"].pct_change().shift(-1)
 
     @staticmethod
-    def _make_xgb():
+    def _make_xgb(params=None):
+        settings = {
+            "max_depth": 2,
+            "learning_rate": 0.025,
+            "n_estimators": 250,
+        }
+        if params:
+            settings.update(params)
         return XGBRegressor(
-            objective="reg:squarederror", n_estimators=250, max_depth=2,
-            learning_rate=0.025, min_child_weight=8, subsample=0.8,
+            objective="reg:squarederror", **settings,
+            min_child_weight=8, subsample=0.8,
             colsample_bytree=0.8, reg_alpha=0.1, reg_lambda=5.0,
             random_state=42, n_jobs=1, verbosity=0,
         )
 
-    def _new_model(self, use_xgb):
-        return self._make_xgb() if use_xgb else Ridge(alpha=1.0)
+    def _new_model(self, use_xgb, params=None):
+        return self._make_xgb(params) if use_xgb else Ridge(alpha=1.0)
+
+    def _tune_xgb(self, data):
+        """Choose a small parameter set on a chronological tail of training data."""
+        default = {"max_depth": 2, "learning_rate": 0.025, "n_estimators": 250}
+        if len(data) < 80:
+            return default
+        split = max(50, int(len(data) * 0.8))
+        if len(data) - split < 15:
+            return default
+        candidates = [
+            default,
+            {"max_depth": 2, "learning_rate": 0.05, "n_estimators": 150},
+            {"max_depth": 3, "learning_rate": 0.025, "n_estimators": 150},
+        ]
+        train_x = data.iloc[:split][self.features]
+        train_y = data.iloc[:split]["Target_Next_Return"]
+        valid_x = data.iloc[split:][self.features]
+        valid_y = data.iloc[split:]["Target_Next_Return"]
+        scores = []
+        for params in candidates:
+            candidate = self._new_model(True, params)
+            candidate.fit(train_x, train_y)
+            prediction = candidate.predict(valid_x)
+            scores.append(mean_absolute_error(valid_y, prediction))
+        return candidates[int(np.argmin(scores))].copy()
 
     def _walk_forward_validate(self, data, use_xgb):
         """Evaluate expanding chronological folds; never shuffle market observations."""
@@ -85,7 +118,8 @@ class PricePredictor:
             end = min(start + test_size, n)
             if start < 30 or end <= start:
                 continue
-            model = self._new_model(use_xgb)
+            params = self._tune_xgb(data.iloc[:start]) if use_xgb else None
+            model = self._new_model(use_xgb, params)
             model.fit(data.iloc[:start][self.features], data.iloc[:start]["Target_Next_Return"])
             predictions.extend(model.predict(data.iloc[start:end][self.features]).tolist())
             actuals.extend(data.iloc[start:end]["Target_Next_Return"].tolist())
@@ -125,7 +159,8 @@ class PricePredictor:
 
         self.model_type = "XGBoost" if use_xgb else "Ridge"
         self._walk_forward_validate(training_data, use_xgb)
-        self.model = self._new_model(use_xgb)
+        self.best_params = self._tune_xgb(training_data) if use_xgb else {}
+        self.model = self._new_model(use_xgb, self.best_params)
         self.model.fit(training_data[self.features], training_data["Target_Next_Return"])
 
         if use_xgb:

@@ -702,6 +702,12 @@ with tab_bt:
 with tab_ai:
     st.markdown("##### 🔍 Model Hangi Göstergelere Ağırlık Verdi?")
     st.caption(f"Kullanılan model: {predictor.model_type or 'Model çalıştırılmadı'}. Özellik önemleri nedensellik göstermez.")
+    if predictor.model_type == 'XGBoost' and predictor.best_params:
+        params = predictor.best_params
+        st.caption(
+            f"Model ayarları · derinlik {params['max_depth']} · "
+            f"öğrenme oranı {params['learning_rate']} · ağaç sayısı {params['n_estimators']}"
+        )
     if predictor.validation_metrics:
         vm = predictor.validation_metrics
         model_mae = vm['mae']
