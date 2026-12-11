@@ -63,7 +63,8 @@ async def run_benchmark(tickers):
         first_date = pd.Timestamp(prices.index.min())
         if first_date.tzinfo is not None:
             first_date = first_date.tz_localize(None)
-        minimum_start = pd.Timestamp.now().normalize() - pd.DateOffset(years=5) - pd.Timedelta(days=10)
+        # Yahoo's period="5y" can begin a few calendar days after the exact anniversary.
+        minimum_start = pd.Timestamp.now().normalize() - pd.DateOffset(years=5) + pd.Timedelta(days=10)
         if first_date.normalize() > minimum_start:
             print(f"[{ticker}] Beş yıla yakın geçmiş yok (başlangıç {first_date:%Y-%m-%d}), atlanıyor.")
             continue
