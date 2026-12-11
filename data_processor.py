@@ -1,20 +1,20 @@
 import numpy as np
 import pandas as pd
-import nltk 
 from nltk.sentiment.vader import SentimentIntensityAnalyzer
-
-# VADER sözlüğünü arka planda indiriyoruz (sadece ilk çalışmada indirir, sonraki çalışmalarda es geçer)
-nltk.download('vader_lexicon', quiet=True)
 
 class DataProcessor:
     def __init__(self, price_data, news_data):
         self.price_data = price_data.copy() if hasattr(price_data, 'copy') else price_data
         self.news_data = news_data.copy() if hasattr(news_data, 'copy') else news_data
         # Sentiment analiz aracını başlatıyoruz
-        self.analyzer = SentimentIntensityAnalyzer()
+        try:
+            self.analyzer = SentimentIntensityAnalyzer()
+        except LookupError:
+            self.analyzer = None
+            print("Uyarı: VADER sözlüğü kurulu değil; haber duyarlılığı nötr (0) kabul edilecek.")
 
     def get_sentiment(self, text):
-        if text == "No News":
+        if text == "No News" or self.analyzer is None:
             return 0.0
         # 'compound' değeri -1 (negatif) ile +1 (pozitif) arasında bir duygu skoru verir
         scores = self.analyzer.polarity_scores(text)
@@ -24,6 +24,7 @@ class DataProcessor:
         print("Merging price and news data, calculating sentiment scores...\n")
         
         # 1. Fiyat verisinin tarih indeksindeki saat ve timezone bilgisini tamamen silip sade bir tarihe çeviriyoruz
+        market_timezone = getattr(pd.DatetimeIndex(self.price_data.index), 'tz', None)
         self.price_data.index = pd.to_datetime(self.price_data.index).normalize().tz_localize(None)
         
         if self.news_data.empty:
@@ -33,9 +34,18 @@ class DataProcessor:
             return self.price_data
 
         # 2. Haber verisinin tarihlerindeki saat ve timezone bilgisini tamamen silip sade bir tarihe çeviriyoruz
-        self.news_data['Date'] = pd.to_datetime(self.news_data['Date']).dt.normalize().dt.tz_localize(None)
+        # Haberlerin tamamını en az bir sonraki fiyat seansına taşı: aynı günün
+        # kapanış sinyaline kapanış sonrası yayınlanan haberler sızmasın.
+        news_dates = pd.to_datetime(self.news_data['Date'], utc=True, errors='coerce')
+        valid_news = self.news_data.loc[news_dates.notna()].copy()
+        news_dates = news_dates.loc[news_dates.notna()].dt.tz_convert(market_timezone or 'UTC').dt.tz_localize(None).dt.normalize()
+        valid_news['Date'] = news_dates.to_numpy()
+        sessions = self.price_data.index
+        session_positions = sessions.searchsorted(valid_news['Date'].to_numpy(), side='right')
+        valid_news = valid_news.loc[session_positions < len(sessions)].copy()
+        valid_news['Date'] = sessions[np.minimum(session_positions[session_positions < len(sessions)], len(sessions)-1)]
 
-        grouped_news = self.news_data.groupby('Date').agg({
+        grouped_news = valid_news.groupby('Date').agg({
             'Title': lambda titles: ' | '.join(titles),
             'Publisher': lambda publishers: ' | '.join(publishers)
         }).reset_index()
@@ -74,8 +84,10 @@ class DataProcessor:
         avg_gain = gain.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
         avg_loss = loss.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
         rs = avg_gain / avg_loss.replace(0, np.nan)
-        res['RSI_14'] = 100.0 - (100.0 / (1.0 + rs))
-        res['RSI_14'] = res['RSI_14'].fillna(50.0)
+        rsi = 100.0 - (100.0 / (1.0 + rs))
+        rsi = rsi.mask((avg_loss == 0) & (avg_gain > 0), 100.0)
+        rsi = rsi.mask((avg_gain == 0) & (avg_loss > 0), 0.0)
+        res['RSI_14'] = rsi.fillna(50.0)
 
         # 3. ATR (Average True Range) - Dinamik Risk ve Stop-Loss Hesaplaması İçin
         if 'High' in res.columns and 'Low' in res.columns:
@@ -83,7 +95,7 @@ class DataProcessor:
             high_close = (res['High'] - res['Close'].shift()).abs()
             low_close = (res['Low'] - res['Close'].shift()).abs()
             tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-            res['ATR_14'] = tr.rolling(14).mean().bfill()
+            res['ATR_14'] = tr.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
         else:
             # High/Low yoksa yaklaşık ATR: fiyatın %2'si
             res['ATR_14'] = res['Close'] * 0.02

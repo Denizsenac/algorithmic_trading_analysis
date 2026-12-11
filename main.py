@@ -105,7 +105,8 @@ async def main():
     if ai_predictor.validation_metrics:
         vm = ai_predictor.validation_metrics
         print(f"Walk-forward ({vm['samples']} tahmin): MAE=%{vm['mae'] * 100:.3f}, "
-              f"RMSE=%{vm['rmse'] * 100:.3f}, yön isabeti=%{vm['directional_accuracy'] * 100:.1f}")
+              f"RMSE=%{vm['rmse'] * 100:.3f}, yön isabeti=%{vm['directional_accuracy'] * 100:.1f}, "
+              f"sıfır-getiri MAE=%{vm['zero_return_mae'] * 100:.3f}")
 
     last_actual_date = strategy_results.index[-1]
     last_actual_price = strategy_results.iloc[-1]['Close']

@@ -36,7 +36,7 @@ In modern algorithmic trading, relying exclusively on technical indicators leads
 1. **Market Data Pipeline:** Asynchronously streams historical OHLCV data via Yahoo Finance.
 2. **Real-Time News NLP Stream:** Scrapes live headlines using Yahoo Finance and an automated **Google News RSS Fallback** engine when primary APIs face rate-limits or geographic bans.
 3. **Hybrid Decision Engine:** Combines dual-trend confirmation (EMA 9/21 cross + SMA 20 filter) and Wilder's Smoothed RSI (14) with VADER sentiment scores to generate high-probability BUY/SELL signals.
-4. **Dynamic Risk Control:** Mitigates drawdowns and locks in floating profits using a volatility-adaptive **ATR Trailing Stop** (`atr_multiplier=2.5`).
+4. **Dynamic Risk Control:** Mitigates drawdowns and locks in floating profits using a volatility-adaptive **ATR Trailing Stop** (`atr_multiplier=2.5`). Close-derived signals execute at the next session open in backtests; stop checks use intraday OHLC and the prior session ATR.
 5. **Stationary AI Predictor:** Avoids spurious random-walk correlations by predicting **percentage returns** rather than raw price levels.
 
 ---
@@ -48,9 +48,9 @@ In modern algorithmic trading, relying exclusively on technical indicators leads
   - **Layer 1 (Gateway & Onboarding):** High-contrast regulatory disclaimer, module previews, and instant access.
   - **Layer 2 (Search & Launchpad):** Clean search interface with one-click popular BIST 30 and US tech chip shortcuts. No unwanted automatic requests.
   - **Layer 3 (Live Terminal):** Interactive Plotly candlestick charts with volume bars, technical overlays, trade markers, backtest performance KPIs, and feature-weight transparency.
-- **🛡️ Sentiment Guard Algorithm:** Automatically regularizes NLP sentiment coefficients to `0.0` when news data is sparse, preventing spurious overfitting on zero-sentiment historical windows.
-- **⚡ Resilient Google News RSS Fallback:** Zero-configuration, zero-API-key fallback ensuring uninterrupted sentiment analysis even when third-party services are throttled.
-- **🧪 Ultra-Fast Offline CI Test Suite:** A comprehensive test suite running in **<0.12 seconds** without network dependencies, verifying models and backtests in GitHub Actions CI across Python 3.11 and 3.12.
+- **🛡️ Sentiment Guard Algorithm:** Excludes the sentiment feature from model training when news observations are sparse, reducing the chance of fitting noise.
+- **⚡ Resilient Google News RSS Fallback:** Zero-configuration, zero-API-key fallback ensuring uninterrupted sentiment analysis even when third-party services are throttled. News is conservatively assigned to the next available market session to avoid same-day close leakage.
+- **🧪 Offline CI Test Suite:** A network-independent test suite checks core data, signal, backtest, and prediction flows in GitHub Actions CI across Python 3.11 and 3.12.
 
 ---
 

@@ -31,8 +31,9 @@ class StrategyEngine:
 
         # 3. Duygu (Sentiment) Katmanı:
         # Haber varsa pozitif duygu alımı destekler, negatif duygu kesin satış üretir ve alımı kilitler.
-        sentiment_positive = self.df['Sentiment_Score'] > 0.05
-        sentiment_negative = self.df['Sentiment_Score'] < -0.05
+        sentiment = self.df.get('Sentiment_Score', pd.Series(0.0, index=self.df.index)).fillna(0.0)
+        sentiment_positive = sentiment > 0.05
+        sentiment_negative = sentiment < -0.05
 
         # Nihai Hibrit Karar:
         buy_condition = (tech_buy | sentiment_positive) & (~sentiment_negative)

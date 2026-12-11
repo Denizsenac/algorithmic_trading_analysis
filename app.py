@@ -707,7 +707,8 @@ with tab_ai:
         st.caption(
             f"Zaman sıralı walk-forward doğrulama · {vm['samples']} tahmin · "
             f"MAE %{vm['mae'] * 100:.3f} · RMSE %{vm['rmse'] * 100:.3f} · "
-            f"Yön doğruluğu %{vm['directional_accuracy'] * 100:.1f}"
+            f"Yön doğruluğu %{vm['directional_accuracy'] * 100:.1f} · "
+            f"Sıfır-getiri MAE %{vm['zero_return_mae'] * 100:.3f}"
         )
     if predictor.feature_importance:
         importance_label = 'XGBoost Gain Önemi' if predictor.model_type == 'XGBoost' else 'Ridge Katsayısı'

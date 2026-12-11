@@ -96,6 +96,8 @@ class PricePredictor:
             "mae": float(mean_absolute_error(actuals, predictions)),
             "rmse": float(np.sqrt(mean_squared_error(actuals, predictions))),
             "directional_accuracy": float(np.mean(np.sign(actuals) == np.sign(predictions))),
+            "zero_return_mae": float(mean_absolute_error(actuals, np.zeros(len(actuals)))),
+            "zero_return_rmse": float(np.sqrt(mean_squared_error(actuals, np.zeros(len(actuals))))),
             "method": "expanding walk-forward",
         }
 
