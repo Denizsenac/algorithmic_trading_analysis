@@ -86,6 +86,7 @@ algorithmic_trading_analysis/
 ├── Backtester.py          # Trade simulator with ATR Trailing Stop, Win Rate, and Max Drawdown
 ├── strategy_engine.py     # Hybrid signal generator (Dual-EMA, SMA20, RSI, Sentiment)
 ├── predictor.py           # XGBoost/Ridge return prediction and walk-forward validation
+├── benchmark_models.py    # Five-year cross-ticker Ridge/XGBoost benchmark (no news)
 ├── data_processor.py      # Technical indicator calculation, feature engineering & data alignment
 ├── data_fetcher.py        # Asynchronous market data fetcher with SSL self-healing
 ├── news_fetcher.py        # Dual-engine financial news scraper (Yahoo Finance + Google News RSS)
@@ -148,6 +149,16 @@ The repository includes a dedicated unit test suite that validates feature calcu
 python test_project.py
 ```
 *Expected execution time: **~0.10s** (All tests green).*
+
+## 📈 Five-Year Model Benchmark
+
+Compare Ridge and XGBoost against a zero-return reference across the app's default BIST and US tickers. This command downloads five years of daily prices from Yahoo Finance; it does not use news or NLP features.
+
+```bash
+python benchmark_models.py
+```
+
+Choose a smaller ticker set or a custom output path with `--tickers` and `--output`. Results are saved to `model_benchmark_5y.csv` and are excluded from Git.
 
 ---
 

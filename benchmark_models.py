@@ -1,0 +1,125 @@
+"""Compare return models across tickers using five-year chronological validation."""
+
+import argparse
+import asyncio
+
+import pandas as pd
+
+from data_fetcher import MarketDataFetcher
+from data_processor import DataProcessor
+from predictor import PricePredictor, XGBRegressor
+
+
+DEFAULT_TICKERS = ["THYAO.IS", "ASELS.IS", "GARAN.IS", "AAPL", "NVDA", "TSLA"]
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Beş yıllık hisse bazlı model kıyaslaması")
+    parser.add_argument("--tickers", nargs="+", default=DEFAULT_TICKERS,
+                        help="Kıyaslanacak semboller (varsayılan: uygulamadaki altı hızlı seçim)")
+    parser.add_argument("--output", default="model_benchmark_5y.csv",
+                        help="CSV sonuç dosyası")
+    return parser.parse_args()
+
+
+async def fetch_prices(ticker):
+    try:
+        return ticker, await MarketDataFetcher(ticker).fetch_data(period="5y")
+    except Exception as exc:
+        print(f"[{ticker}] Veri çekme hatası: {exc}")
+        return ticker, pd.DataFrame()
+
+
+async def run_benchmark(tickers):
+    if XGBRegressor is None:
+        raise RuntimeError("XGBoost bu Python ortamında kurulu değil. requirements.txt paketlerini yükleyin.")
+
+    # Fetch sequentially to reduce Yahoo Finance throttling across symbols.
+    fetched = []
+    for ticker in tickers:
+        fetched.append(await fetch_prices(ticker))
+    records = []
+    for ticker, prices in fetched:
+        if prices is None or prices.empty:
+            print(f"[{ticker}] Veri gelmedi, atlanıyor.")
+            continue
+
+        # Haber verisi özellikle kullanılmıyor: ilk kıyas yalnızca fiyat/teknik özelliklerle.
+        processor = DataProcessor(prices, pd.DataFrame())
+        data = processor.calculate_indicators(processor.merge_data())
+        if data.empty:
+            print(f"[{ticker}] İndikatörler için yeterli veri yok, atlanıyor.")
+            continue
+
+        print(f"[{ticker}] {len(data)} fiyat satırı ile modeller değerlendiriliyor.")
+        predictors = {}
+        for model_name in ("ridge", "xgboost"):
+            predictor = PricePredictor(data, model_type=model_name)
+            predictor.train_and_predict()
+            if predictor.model_type.lower() != model_name:
+                print(f"[{ticker}] {model_name} seçilemedi ({predictor.model_type}), atlanıyor.")
+                continue
+            predictors[model_name] = predictor
+            metrics = predictor.validation_metrics
+            if not metrics:
+                print(f"[{ticker}] {model_name} için yeterli walk-forward tahmini yok.")
+                continue
+            records.append({
+                "Ticker": ticker,
+                "Model": model_name,
+                "Validation_Samples": metrics["samples"],
+                "MAE_Pct": metrics["mae"] * 100,
+                "RMSE_Pct": metrics["rmse"] * 100,
+                "Directional_Accuracy_Pct": metrics["directional_accuracy"] * 100,
+                "Zero_Return_MAE_Pct": metrics["zero_return_mae"] * 100,
+                "Improvement_vs_Zero_Pct": (
+                    (metrics["zero_return_mae"] - metrics["mae"])
+                    / metrics["zero_return_mae"] * 100
+                    if metrics["zero_return_mae"] else 0.0
+                ),
+                "XGB_Max_Depth": predictor.best_params.get("max_depth"),
+                "XGB_Learning_Rate": predictor.best_params.get("learning_rate"),
+                "XGB_N_Estimators": predictor.best_params.get("n_estimators"),
+            })
+
+        # Both models share the same chronological folds, so one baseline row per ticker.
+        reference = next(iter(predictors.values()), None)
+        if reference and reference.validation_metrics:
+            metrics = reference.validation_metrics
+            records.append({
+                "Ticker": ticker,
+                "Model": "zero_return",
+                "Validation_Samples": metrics["samples"],
+                "MAE_Pct": metrics["zero_return_mae"] * 100,
+                "RMSE_Pct": metrics["zero_return_rmse"] * 100,
+                "Directional_Accuracy_Pct": None,
+                "Zero_Return_MAE_Pct": metrics["zero_return_mae"] * 100,
+                "Improvement_vs_Zero_Pct": 0.0,
+                "XGB_Max_Depth": None,
+                "XGB_Learning_Rate": None,
+                "XGB_N_Estimators": None,
+            })
+    return pd.DataFrame(records)
+
+
+def main():
+    args = parse_args()
+    results = asyncio.run(run_benchmark([ticker.upper() for ticker in args.tickers]))
+    if results.empty:
+        print("Kıyaslama sonucu üretilemedi.")
+        return
+
+    results.to_csv(args.output, index=False, encoding="utf-8-sig")
+    print("\nHisse ve model sonuçları (MAE / RMSE yüzdesel getiri puanında):")
+    print(results.round(3).to_string(index=False))
+    model_summary = (results[results["Model"].isin(["ridge", "xgboost"])]
+                     .groupby("Model")["Improvement_vs_Zero_Pct"].median()
+                     .sort_values(ascending=False))
+    if not model_summary.empty:
+        print("\nMedyan MAE iyileşmesi sıfır-getiri referansına göre:")
+        print(model_summary.round(2).to_string())
+    print(f"\nCSV kaydedildi: {args.output}")
+
+
+if __name__ == "__main__":
+    main()
