@@ -42,6 +42,7 @@ class EventRecord:
 
     title: str
     category: EventCategory
+    event_type: str  # Open vocabulary; `category` remains a broad parent group.
     country: str
     source_name: str
     source_url: str
@@ -62,8 +63,8 @@ class EventRecord:
     transaction_side: Optional[TransactionSide] = None
 
     def __post_init__(self):
-        if not self.title.strip():
-            raise ValueError("title boş olamaz")
+        if not self.title.strip() or not self.event_type.strip():
+            raise ValueError("title ve event_type boş olamaz")
         if not self.country.strip() or not self.source_name.strip():
             raise ValueError("country ve source_name boş olamaz")
         if not self.source_url.strip():

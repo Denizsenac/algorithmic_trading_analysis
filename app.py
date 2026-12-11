@@ -14,6 +14,7 @@ from strategy_engine import StrategyEngine
 from Backtester import Backtester
 from predictor import PricePredictor
 from visualizer import MarketVisualizer
+from llm_event_analyzer import analyze_news_event
 
 # -----------------------------------------------------------------------------
 # Sayfa Konfigürasyonu
@@ -740,6 +741,40 @@ with tab_ai:
 
 with tab_news:
     st.markdown("##### 🗞️ Çekilen Son Haber Başlıkları ve Duygu Rozetleri")
+    st.markdown("##### 🧠 Yeni AI ile Olayı İncele")
+    st.caption(
+        "Bir haber başlığı veya metni gönder. AI olay türünü açık uçlu tanımlar; "
+        "bu ilk inceleme piyasa etkisi tahmini ya da al/sat sinyali değildir."
+    )
+    suggested_text = ""
+    if news_df is not None and not news_df.empty:
+        suggested_text = str(news_df.iloc[0].get("Title", ""))
+    event_text = st.text_area(
+        "Haber başlığı veya metni",
+        value=suggested_text,
+        height=120,
+        key="llm_event_text",
+        placeholder="İncelemek istediğin haber metnini buraya yapıştır...",
+    )
+    if st.button("Gemini ile olayı çözümle", key="analyze_news_event"):
+        if not event_text.strip():
+            st.warning("Önce analiz edilecek bir haber başlığı veya metni gir.")
+        else:
+            try:
+                with st.spinner("Haber olayı yapılandırılıyor..."):
+                    event_analysis = analyze_news_event(event_text)
+                st.json(event_analysis)
+                st.caption(
+                    "Olay türü sabit listeye bağlı değildir. Şiddet ve yön, metinden "
+                    "çıkarılan ilk yorumdur; gerçek fiyat etkisi ayrıca ölçülmelidir."
+                )
+            except Exception as exc:
+                st.error(
+                    "Gemini analizi tamamlanamadı. API anahtarını, model adını, "
+                    "ücretsiz kota durumunu ve internet bağlantısını kontrol et."
+                )
+                st.caption(f"Hata türü: {type(exc).__name__}")
+
     if news_df is not None and not news_df.empty:
         dp = DataProcessor(raw_prices, news_df)
         for _, n in news_df.head(10).iterrows():

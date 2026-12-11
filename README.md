@@ -88,6 +88,7 @@ algorithmic_trading_analysis/
 ├── predictor.py           # XGBoost/Ridge return prediction and walk-forward validation
 ├── benchmark_models.py    # Five-year cross-ticker Ridge/XGBoost benchmark (no news)
 ├── event_intelligence.py # Source-backed political, macro, and market event records
+├── llm_event_analyzer.py # Gemini open-vocabulary news event extraction
 ├── data_processor.py      # Technical indicator calculation, feature engineering & data alignment
 ├── data_fetcher.py        # Asynchronous market data fetcher with SSL self-healing
 ├── news_fetcher.py        # Dual-engine financial news scraper (Yahoo Finance + Google News RSS)
@@ -163,7 +164,18 @@ Choose a smaller ticker set or a custom output path with `--tickers` and `--outp
 
 ## 🗞️ Event Intelligence: First Increment
 
-`event_intelligence.py` establishes the event data contract before connecting headline feeds or using event labels in a model. Each record keeps the event time separate from the time it became public, and stores source, country, named entities, affected tickers/sectors, direction, severity, novelty, relevance, and classification confidence. Politician transaction records can additionally retain the reported asset, buy/sell/exchange side, transaction date, and public disclosure date. This supports political/legal events, elections, regulation, fiscal/debt events, sanctions/trade, energy supply, central-bank decisions, and publicly disclosed politician transactions.
+`event_intelligence.py` establishes the event data contract. `category` is a broad grouping, while `event_type` is open text so new events are not restricted to a hard-coded list. Each record keeps event time separate from public time, and stores source, country, named entities, affected tickers/sectors, direction, severity, novelty, relevance, and classification confidence. Politician transaction records can additionally retain the reported asset, buy/sell/exchange side, transaction date, and public disclosure date.
+
+`llm_event_analyzer.py` uses Gemini to extract a structured interpretation from one pasted headline/article at a time. The news tab offers a manual preview and can prefill the latest fetched headline. The response includes an open-vocabulary event type, broad category, entities, possible market channels, severity, confidence, evidence excerpts, and unknowns. This is only an AI-assisted text interpretation: it does not save an event, calculate its realized market impact, or generate a buy/sell signal.
+
+For local setup, put the key in the ignored `.env` file (never commit the key):
+
+```text
+GEMINI_API_KEY=your_key_here
+LLM_MODEL=gemini-3.7-flash
+```
+
+Install the declared packages with `pip install -r requirements.txt`. Gemini's free tier has changing quotas, and Google's pricing page says free-tier prompts may be used to improve its products; use public news text only for this prototype.
 
 The transparent `priority_score` (0–100) is only a **review queue score**:
 
@@ -175,7 +187,7 @@ It is not a probability, expected return, or buy/sell signal. The system must me
 
 The public timestamp is the usable timestamp for backtests. Public politician disclosures are delayed records, not a complete real-time portfolio feed. The U.S. Senate's disclosure rules allow a Periodic Transaction Report (PTR) to be filed up to 45 days after a transaction, and the report may become publicly available later; a politician's reported transaction therefore cannot be treated as information investors knew on the trade date. [Senate financial-disclosure rules](https://www.ethics.senate.gov/ethicsrules/financialdisclosure/). For Turkish listed-company disclosures, KAP states that material/special circumstances are disclosed when they arise or become known. [KAP general information](https://www.kap.org.tr/tr/about/genel-bilgi).
 
-Historical event/NLP features are not yet connected to the five-year benchmark. The next measured increment is to assemble a small, timestamped BIST event sample, calculate benchmark-adjusted responses around selected events, then compare price-only versus event-augmented models on identical chronological folds. This will show whether event data adds out-of-sample value before it is used in the terminal.
+Historical event/NLP features are not yet connected to the five-year benchmark. The next measured increment is to save timestamped, source-backed events, assemble a small BIST event sample, calculate benchmark-adjusted responses around selected events, then compare price-only versus event-augmented models on identical chronological folds. This will show whether event data adds out-of-sample value before it is used in the terminal.
 
 ---
 
