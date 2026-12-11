@@ -10,13 +10,29 @@ from data_processor import DataProcessor
 from predictor import PricePredictor, XGBRegressor
 
 
-DEFAULT_TICKERS = ["THYAO.IS", "ASELS.IS", "GARAN.IS", "AAPL", "NVDA", "TSLA"]
+BIST_30 = [
+    "AEFES.IS", "AKBNK.IS", "ASELS.IS", "ASTOR.IS", "BIMAS.IS", "EKGYO.IS",
+    "ENKAI.IS", "EREGL.IS", "FROTO.IS", "GARAN.IS", "GUBRF.IS", "ISCTR.IS",
+    "KCHOL.IS", "KRDMD.IS", "MGROS.IS", "PETKM.IS", "PGSUS.IS", "SAHOL.IS",
+    "SASA.IS", "SISE.IS", "TAVHL.IS", "TCELL.IS", "THYAO.IS", "TOASO.IS",
+    "TRALT.IS", "TRMET.IS", "TTKOM.IS", "TUPRS.IS", "VAKBN.IS", "YKBNK.IS",
+]
+
+# A diversified selection of Nasdaq-100 members, rather than only the app's three US shortcuts.
+US_LARGE_CAP = [
+    "AAPL", "ADBE", "ADI", "ADP", "AMD", "AMGN", "AMZN", "AMAT", "APP", "ARM",
+    "ASML", "AVGO", "BKNG", "CEG", "CSCO", "COST", "CRWD", "GOOGL", "GOOG",
+    "INTC", "META", "MSFT", "MU", "NFLX", "NVDA", "PLTR", "QCOM", "TMUS",
+    "TSLA", "TXN",
+]
+
+DEFAULT_TICKERS = BIST_30 + US_LARGE_CAP
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Beş yıllık hisse bazlı model kıyaslaması")
     parser.add_argument("--tickers", nargs="+", default=DEFAULT_TICKERS,
-                        help="Kıyaslanacak semboller (varsayılan: uygulamadaki altı hızlı seçim)")
+                        help="Kıyaslanacak semboller (varsayılan: 30 BIST 30 + 30 Nasdaq-100 hissesi)")
     parser.add_argument("--output", default="model_benchmark_5y.csv",
                         help="CSV sonuç dosyası")
     return parser.parse_args()

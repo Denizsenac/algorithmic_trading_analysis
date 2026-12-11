@@ -152,7 +152,7 @@ python test_project.py
 
 ## 📈 Five-Year Model Benchmark
 
-Compare Ridge and XGBoost against a zero-return reference across the app's default BIST and US tickers. This command downloads five years of daily prices from Yahoo Finance; it does not use news or NLP features.
+Compare Ridge and XGBoost against a zero-return reference across 30 current BIST 30 constituents and a diversified selection of 30 Nasdaq-100 stocks. This command downloads five years of daily prices from Yahoo Finance; it does not use news or NLP features. Models are trained separately per ticker in this first experiment, then compared across the larger stock universe.
 
 ```bash
 python benchmark_models.py
