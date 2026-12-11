@@ -87,6 +87,7 @@ algorithmic_trading_analysis/
 ├── strategy_engine.py     # Hybrid signal generator (Dual-EMA, SMA20, RSI, Sentiment)
 ├── predictor.py           # XGBoost/Ridge return prediction and walk-forward validation
 ├── benchmark_models.py    # Five-year cross-ticker Ridge/XGBoost benchmark (no news)
+├── event_intelligence.py # Source-backed political, macro, and market event records
 ├── data_processor.py      # Technical indicator calculation, feature engineering & data alignment
 ├── data_fetcher.py        # Asynchronous market data fetcher with SSL self-healing
 ├── news_fetcher.py        # Dual-engine financial news scraper (Yahoo Finance + Google News RSS)
@@ -159,6 +160,22 @@ python benchmark_models.py
 ```
 
 Choose a smaller ticker set or a custom output path with `--tickers` and `--output`. Results are saved to `model_benchmark_5y_market_features.csv` and are excluded from Git; the previous price-only report remains in `model_benchmark_5y.csv`.
+
+## 🗞️ Event Intelligence: First Increment
+
+`event_intelligence.py` establishes the event data contract before connecting headline feeds or using event labels in a model. Each record keeps the event time separate from the time it became public, and stores source, country, named entities, affected tickers/sectors, direction, severity, novelty, relevance, and classification confidence. Politician transaction records can additionally retain the reported asset, buy/sell/exchange side, transaction date, and public disclosure date. This supports political/legal events, elections, regulation, fiscal/debt events, sanctions/trade, energy supply, central-bank decisions, and publicly disclosed politician transactions.
+
+The transparent `priority_score` (0–100) is only a **review queue score**:
+
+```text
+100 × (severity / 5) × source reliability × novelty × relevance × classification confidence
+```
+
+It is not a probability, expected return, or buy/sell signal. The system must measure realized market response separately with an event study: the asset's return minus a suitable market benchmark over a stated number of trading sessions. For example, a Turkish political event can be evaluated against BIST 100 (`XU100.IS`), while a US event can be compared with a broad US benchmark, with concurrent market drivers recorded as context.
+
+The public timestamp is the usable timestamp for backtests. Public politician disclosures are delayed records, not a complete real-time portfolio feed. The U.S. Senate's disclosure rules allow a Periodic Transaction Report (PTR) to be filed up to 45 days after a transaction, and the report may become publicly available later; a politician's reported transaction therefore cannot be treated as information investors knew on the trade date. [Senate financial-disclosure rules](https://www.ethics.senate.gov/ethicsrules/financialdisclosure/). For Turkish listed-company disclosures, KAP states that material/special circumstances are disclosed when they arise or become known. [KAP general information](https://www.kap.org.tr/tr/about/genel-bilgi).
+
+Historical event/NLP features are not yet connected to the five-year benchmark. The next measured increment is to assemble a small, timestamped BIST event sample, calculate benchmark-adjusted responses around selected events, then compare price-only versus event-augmented models on identical chronological folds. This will show whether event data adds out-of-sample value before it is used in the terminal.
 
 ---
 
