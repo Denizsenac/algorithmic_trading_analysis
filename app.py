@@ -704,12 +704,21 @@ with tab_ai:
     st.caption(f"Kullanılan model: {predictor.model_type or 'Model çalıştırılmadı'}. Özellik önemleri nedensellik göstermez.")
     if predictor.validation_metrics:
         vm = predictor.validation_metrics
+        model_mae = vm['mae']
+        baseline_mae = vm['zero_return_mae']
         st.caption(
             f"Zaman sıralı walk-forward doğrulama · {vm['samples']} tahmin · "
-            f"MAE %{vm['mae'] * 100:.3f} · RMSE %{vm['rmse'] * 100:.3f} · "
+            f"Model MAE %{model_mae * 100:.3f} · RMSE %{vm['rmse'] * 100:.3f} · "
             f"Yön doğruluğu %{vm['directional_accuracy'] * 100:.1f} · "
-            f"Sıfır-getiri MAE %{vm['zero_return_mae'] * 100:.3f}"
+            f"Sıfır-getiri referans MAE %{baseline_mae * 100:.3f}"
         )
+        if model_mae < baseline_mae:
+            improvement = (baseline_mae - model_mae) / baseline_mae * 100 if baseline_mae else 0.0
+            st.success(f"Referansı geçti: model MAE'si sıfır-getiri tahmininden %{improvement:.1f} daha düşük.")
+        elif model_mae > baseline_mae:
+            st.warning("Referansı geçemedi: bu dönemde sıfır-getiri tahmini daha düşük MAE verdi.")
+        else:
+            st.info("Model ve sıfır-getiri referansı aynı MAE değerini verdi.")
     if predictor.feature_importance:
         importance_label = 'XGBoost Gain Önemi' if predictor.model_type == 'XGBoost' else 'Ridge Katsayısı'
         fdf = pd.DataFrame(list(predictor.feature_importance.items()), columns=['Öznitelik', importance_label])
