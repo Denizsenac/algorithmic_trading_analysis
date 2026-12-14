@@ -1,0 +1,234 @@
+"""Five-year walk-forward benchmark for up/down direction forecasts.
+
+This is an experimental price-only classification benchmark. It compares
+learned classifiers with both always-up and training-fold majority baselines.
+"""
+
+import argparse
+import asyncio
+
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, balanced_accuracy_score, recall_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+from benchmark_models import DEFAULT_TICKERS, add_market_returns, fetch_prices
+from data_processor import DataProcessor
+from predictor import PricePredictor
+
+try:
+    from xgboost import XGBClassifier
+except ImportError:
+    XGBClassifier = None
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Five-year chronological up/down classification benchmark"
+    )
+    parser.add_argument("--tickers", nargs="+", default=DEFAULT_TICKERS)
+    parser.add_argument("--horizons", nargs="+", type=int, choices=(1, 5), default=(1, 5))
+    parser.add_argument("--summary-output", default="direction_benchmark_5y_summary.csv")
+    parser.add_argument("--predictions-output", default="direction_benchmark_5y_oof.csv")
+    return parser.parse_args()
+
+
+def build_classifiers(y_train):
+    """Create fixed, modest models; no parameters are selected on test folds."""
+    counts = np.bincount(np.asarray(y_train, dtype=int), minlength=2)
+    positive = max(int(counts[1]), 1)
+    negative = max(int(counts[0]), 1)
+    models = {
+        "logistic_balanced": make_pipeline(
+            StandardScaler(),
+            LogisticRegression(class_weight="balanced", max_iter=2000, random_state=42),
+        ),
+        "random_forest_balanced": RandomForestClassifier(
+            n_estimators=250, max_depth=5, min_samples_leaf=10,
+            class_weight="balanced_subsample", random_state=42, n_jobs=1,
+        ),
+    }
+    if XGBClassifier is not None:
+        models["xgboost_classifier"] = XGBClassifier(
+            objective="binary:logistic", eval_metric="logloss", n_estimators=150,
+            max_depth=2, learning_rate=0.025, min_child_weight=8,
+            subsample=0.8, colsample_bytree=0.8,
+            reg_alpha=0.1, reg_lambda=5.0,
+            scale_pos_weight=negative / positive,
+            random_state=42, n_jobs=1, verbosity=0,
+        )
+    return models
+
+
+def walk_forward_direction(data, ticker, horizon):
+    """Return fold-wise predictions using purged expanding chronological folds."""
+    predictor = PricePredictor(data, model_type="ridge", horizon=horizon)
+    predictor._prepare_features()
+    # Keep this first classifier experiment strictly price/market based.
+    features = [feature for feature in predictor.features if feature != "Sentiment_Score"]
+    predictor.df["Target_Up"] = (predictor.df["Target_Next_Return"] > 0).astype(float)
+    clean = predictor.df.replace([np.inf, -np.inf], np.nan).dropna(
+        subset=features + ["Target_Next_Return", "Target_Next_Date"]
+    ).copy()
+    clean["Target_Up"] = (clean["Target_Next_Return"] > 0).astype(int)
+    n = len(clean)
+    if n < 50:
+        return []
+
+    first_test = max(40, int(n * 0.65))
+    average_fold = int(np.ceil((n - first_test) / 5))
+    test_size = max(horizon, int(np.ceil(average_fold / horizon) * horizon))
+    records = []
+    last_test_source_position = None
+    fold = 0
+    for start in range(first_test, n, test_size):
+        end = min(start + test_size, n)
+        validation_start = clean.index[start]
+        train = clean.iloc[:start]
+        train = train[train["Target_Next_Date"] <= validation_start]
+        if len(train) < 30 or train["Target_Up"].nunique() < 2:
+            continue
+        fold += 1
+
+        test_positions = []
+        for position in range(start, end):
+            source_position = int(clean.iloc[position]["_Source_Position"])
+            if (
+                last_test_source_position is None
+                or source_position - last_test_source_position >= horizon
+            ):
+                test_positions.append(position)
+                last_test_source_position = source_position
+        if not test_positions:
+            continue
+
+        test = clean.iloc[test_positions]
+        x_train, y_train = train[features], train["Target_Up"]
+        x_test, y_test = test[features], test["Target_Up"].to_numpy()
+        train_majority = int(y_train.mean() >= 0.5)
+        prediction_sets = {
+            "baseline_always_up": np.ones(len(test), dtype=int),
+            "baseline_train_majority": np.full(len(test), train_majority, dtype=int),
+        }
+        for name, model in build_classifiers(y_train).items():
+            model.fit(x_train, y_train)
+            probabilities = model.predict_proba(x_test)[:, 1]
+            prediction_sets[name] = (probabilities >= 0.5).astype(int)
+
+        for model_name, predicted_up in prediction_sets.items():
+            for row_index, (_, row) in enumerate(test.iterrows()):
+                records.append({
+                    "Ticker": ticker,
+                    "Horizon_Sessions": horizon,
+                    "Fold": fold,
+                    "Model": model_name,
+                    "Prediction_Date": test.index[row_index],
+                    "Target_Date": row["Target_Next_Date"],
+                    "Actual_Up": int(y_test[row_index]),
+                    "Predicted_Up": int(predicted_up[row_index]),
+                })
+    return records
+
+
+def summarize_direction_predictions(predictions):
+    """Report accuracy, balanced accuracy, and each class recall."""
+    columns = [
+        "Horizon_Sessions", "Model", "Samples", "Tickers", "Accuracy_Pct",
+        "Balanced_Accuracy_Pct", "Up_Recall_Pct", "Down_Recall_Pct",
+        "Predicted_Up_Pct", "Actual_Up_Pct", "Median_Ticker_Accuracy_Pct",
+        "Mean_Ticker_Balanced_Accuracy_Pct", "Median_Ticker_Balanced_Accuracy_Pct",
+    ]
+    if predictions is None or predictions.empty:
+        return pd.DataFrame(columns=columns)
+    rows = []
+    for (horizon, model), group in predictions.groupby(["Horizon_Sessions", "Model"]):
+        actual = group["Actual_Up"].astype(int).to_numpy()
+        predicted = group["Predicted_Up"].astype(int).to_numpy()
+        scored = group.assign(
+            _Correct=(group["Actual_Up"].astype(int) == group["Predicted_Up"].astype(int))
+        )
+        ticker_accuracy = scored.groupby("Ticker")["_Correct"].mean()
+        ticker_balanced = []
+        for _, ticker_rows in group.groupby("Ticker"):
+            ticker_actual = ticker_rows["Actual_Up"].astype(int).to_numpy()
+            if len(np.unique(ticker_actual)) > 1:
+                ticker_balanced.append(balanced_accuracy_score(
+                    ticker_actual, ticker_rows["Predicted_Up"].astype(int).to_numpy()
+                ))
+        rows.append({
+            "Horizon_Sessions": int(horizon),
+            "Model": model,
+            "Samples": len(group),
+            "Tickers": group["Ticker"].nunique(),
+            "Accuracy_Pct": accuracy_score(actual, predicted) * 100,
+            "Balanced_Accuracy_Pct": balanced_accuracy_score(actual, predicted) * 100,
+            "Up_Recall_Pct": recall_score(actual, predicted, pos_label=1, zero_division=0) * 100,
+            "Down_Recall_Pct": recall_score(actual, predicted, pos_label=0, zero_division=0) * 100,
+            "Predicted_Up_Pct": predicted.mean() * 100,
+            "Actual_Up_Pct": actual.mean() * 100,
+            "Median_Ticker_Accuracy_Pct": ticker_accuracy.median() * 100,
+            "Mean_Ticker_Balanced_Accuracy_Pct": (
+                float(np.mean(ticker_balanced) * 100) if ticker_balanced else np.nan
+            ),
+            "Median_Ticker_Balanced_Accuracy_Pct": (
+                float(np.median(ticker_balanced) * 100) if ticker_balanced else np.nan
+            ),
+        })
+    return pd.DataFrame(rows, columns=columns).sort_values(
+        ["Horizon_Sessions", "Balanced_Accuracy_Pct"], ascending=[True, False]
+    )
+
+
+async def run_benchmark(tickers, horizons):
+    _, bist_index = await fetch_prices("XU100.IS")
+    _, us_market = await fetch_prices("SPY")
+    if bist_index.empty or us_market.empty:
+        raise RuntimeError("XU100.IS veya SPY verisi alınamadı; yön testi durduruldu.")
+
+    rows = []
+    for ticker in tickers:
+        _, prices = await fetch_prices(ticker)
+        if prices is None or prices.empty:
+            continue
+        first_date = pd.Timestamp(prices.index.min())
+        if first_date.tzinfo is not None:
+            first_date = first_date.tz_localize(None)
+        minimum_start = (
+            pd.Timestamp.now().normalize() - pd.DateOffset(years=5)
+            + pd.Timedelta(days=10)
+        )
+        if first_date.normalize() > minimum_start:
+            print(f"[{ticker}] 5 yıla yakın veri yok; atlandı ({first_date:%Y-%m-%d}).")
+            continue
+        processor = DataProcessor(prices, pd.DataFrame())
+        data = processor.calculate_indicators(processor.merge_data())
+        reference = bist_index if ticker.endswith(".IS") else us_market
+        data = add_market_returns(data, reference)
+        for horizon in horizons:
+            print(f"[{ticker}] {horizon} seans yön testi hazırlanıyor.")
+            rows.extend(walk_forward_direction(data, ticker, horizon))
+    return pd.DataFrame(rows)
+
+
+def main():
+    args = parse_args()
+    predictions = asyncio.run(run_benchmark(
+        [ticker.upper() for ticker in args.tickers], args.horizons
+    ))
+    if predictions.empty:
+        raise SystemExit(
+            "Yön testi için sonuç üretilemedi. Veri bağlantısını ve uygun hisse geçmişini kontrol et."
+        )
+    summary = summarize_direction_predictions(predictions)
+    summary.to_csv(args.summary_output, index=False, encoding="utf-8-sig")
+    predictions.to_csv(args.predictions_output, index=False, encoding="utf-8-sig")
+    print("\nYukarı/aşağı walk-forward sonuçları (yüzde):")
+    print(summary.round(2).to_string(index=False))
+    print(f"\nÖzet: {args.summary_output}\nTahminler: {args.predictions_output}")
+
+
+if __name__ == "__main__":
+    main()

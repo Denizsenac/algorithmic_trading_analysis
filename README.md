@@ -207,7 +207,7 @@ On Windows PowerShell, first change to the repository folder and use its virtual
 
 ```powershell
 Set-Location "C:\Users\Deniz Sena\algorithmic_trading_analysis"
-.\venv\Scripts\python.exe .\capture_news_events.py --tickers THYAO.IS ASELS.IS AAPL NVDA --max-new 3
+python .\capture_news_events.py --tickers THYAO.IS ASELS.IS AAPL NVDA --max-new 3
 ```
 
 The existing Gemini API classifies each new headline into open-vocabulary `event_type`, broad category, exposure scope (issuer/sector/country/global), direction, severity, and confidence. The collector stores publication time separately from first-seen/usable time, deduplicates articles, records which ticker feeds were checked, and caps each run to control free-tier use. `news_event_features.py` assigns news conservatively to the next trading session and builds scope, severity, direction, and hashed open-vocabulary event-type features. The benchmark can compare `price_only` with `price_plus_events` on the same feed-covered dates:
@@ -217,6 +217,25 @@ python benchmark_models.py --horizon 1 --target-mode absolute --news-events-csv 
 ```
 
 A fresh or sparse archive is expected to produce too few validation rows; do not interpret it as a five-year news backtest. A verified historical archive is still needed for that.
+
+### Up/down direction experiment
+
+Return MAE and direction accuracy answer different questions. This price-only experiment evaluates whether the model classifies the next 1-session or 5-session stock move as up/down. It compares class-weighted Logistic Regression, Random Forest, and (when installed) XGBoost Classifier against both an always-up forecast and the majority direction observed in each fold's training history. Folds are chronological, 5-session test outcomes do not overlap, and training labels that extend past the test cutoff are purged.
+
+On Windows PowerShell:
+
+```powershell
+Set-Location "C:\Users\Deniz Sena\algorithmic_trading_analysis"
+python .\benchmark_direction.py --horizons 1 5
+```
+
+The summary reports accuracy, balanced accuracy, up/down recall, and the share of up predictions. Balanced accuracy is the key direction metric when a model overpredicts one class. This experiment needs live 5-year price data and does not include historical news, which is not currently archived.
+
+The code-only regression suite (no market download/API quota) can be run with:
+
+```powershell
+python -m unittest discover -v
+```
 
 ## 🗞️ Event Intelligence: First Increment
 

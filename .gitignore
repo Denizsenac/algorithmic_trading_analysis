@@ -13,3 +13,4 @@ model_benchmark_scaling_*.csv
 model_panel_*.csv
 model_targets_*.csv
 news_events.csv
+direction_benchmark_5y_*.csv
