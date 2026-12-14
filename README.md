@@ -203,6 +203,13 @@ The app's current Yahoo/RSS sources return recent headlines, not a five-year art
 python capture_news_events.py --tickers THYAO.IS ASELS.IS GARAN.IS AAPL NVDA TSLA --max-new 10
 ```
 
+On Windows PowerShell, first change to the repository folder and use its virtual environment (or replace that Python path with your installed environment):
+
+```powershell
+Set-Location "C:\Users\Deniz Sena\algorithmic_trading_analysis"
+.\venv\Scripts\python.exe .\capture_news_events.py --tickers THYAO.IS ASELS.IS AAPL NVDA --max-new 3
+```
+
 The existing Gemini API classifies each new headline into open-vocabulary `event_type`, broad category, exposure scope (issuer/sector/country/global), direction, severity, and confidence. The collector stores publication time separately from first-seen/usable time, deduplicates articles, records which ticker feeds were checked, and caps each run to control free-tier use. `news_event_features.py` assigns news conservatively to the next trading session and builds scope, severity, direction, and hashed open-vocabulary event-type features. The benchmark can compare `price_only` with `price_plus_events` on the same feed-covered dates:
 
 ```bash

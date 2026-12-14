@@ -1,0 +1,264 @@
+"""Focused regression tests for target construction and event archive safety."""
+
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+import capture_news_events
+from news_event_features import attach_event_features
+from predictor import PricePredictor
+
+
+class FakeNewsFetcher:
+    articles = pd.DataFrame()
+    status = "ok"
+    source = "test-feed"
+
+    def __init__(self, ticker):
+        self.ticker = ticker
+        self.last_fetch_status = self.status
+        self.last_source = self.source
+
+    def fetch_news(self):
+        return self.articles.copy()
+
+
+class TestReturnTargets(unittest.TestCase):
+    def setUp(self):
+        self.index = pd.bdate_range("2024-01-01", periods=120)
+        stock_returns = np.resize(np.array([0.01, -0.02, 0.005, 0.0]), len(self.index))
+        benchmark_returns = np.resize(np.array([0.002, 0.004, -0.003, 0.001]), len(self.index))
+        self.prices = pd.DataFrame(
+            {
+                "Close": 100 * np.cumprod(1 + stock_returns),
+                "Benchmark_Close": 200 * np.cumprod(1 + benchmark_returns),
+                "Volume": np.arange(len(self.index)) + 1000,
+            },
+            index=self.index,
+        )
+
+    def test_one_session_absolute_target(self):
+        predictor = PricePredictor(self.prices, model_type="ridge")
+        predictor._prepare_features()
+        expected = self.prices.Close.shift(-1) / self.prices.Close - 1
+        np.testing.assert_allclose(
+            predictor.df.Target_Next_Return.iloc[:-1], expected.iloc[:-1]
+        )
+        self.assertTrue(pd.isna(predictor.df.Target_Next_Return.iloc[-1]))
+
+    def test_five_session_absolute_target_and_date(self):
+        predictor = PricePredictor(self.prices, model_type="ridge", horizon=5)
+        predictor._prepare_features()
+        expected = self.prices.Close.shift(-5) / self.prices.Close - 1
+        np.testing.assert_allclose(
+            predictor.df.Target_Next_Return.iloc[:-5], expected.iloc[:-5]
+        )
+        self.assertEqual(predictor.df.Target_Next_Date.iloc[0], self.index[5])
+
+    def test_excess_target_subtracts_market_return(self):
+        predictor = PricePredictor(
+            self.prices, model_type="ridge", horizon=5, target_mode="excess"
+        )
+        predictor._prepare_features()
+        expected = (
+            self.prices.Close.shift(-5) / self.prices.Close - 1
+            - (self.prices.Benchmark_Close.shift(-5) / self.prices.Benchmark_Close - 1)
+        )
+        np.testing.assert_allclose(
+            predictor.df.Target_Next_Return.iloc[:-5], expected.iloc[:-5]
+        )
+
+    def test_excess_target_requires_benchmark(self):
+        predictor = PricePredictor(
+            self.prices.drop(columns="Benchmark_Close"), target_mode="excess"
+        )
+        with self.assertRaisesRegex(ValueError, "Benchmark_Close"):
+            predictor._prepare_features()
+
+    def test_invalid_horizon_is_rejected(self):
+        with self.assertRaises(ValueError):
+            PricePredictor(self.prices, horizon=3)
+
+    def test_walk_forward_purges_labels_past_validation_cutoff(self):
+        predictor = PricePredictor(self.prices, model_type="ridge", horizon=5)
+        predictor._prepare_features()
+        data = predictor.df.dropna(subset=["Target_Next_Return"] + predictor.features)
+        fitted_indexes = []
+
+        class SpyModel:
+            def fit(self, x, y):
+                fitted_indexes.append(x.index.copy())
+                return self
+
+            def predict(self, x):
+                return np.zeros(len(x))
+
+        with patch.object(predictor, "_new_model", side_effect=lambda *a, **k: SpyModel()):
+            predictor._walk_forward_validate(data, use_xgb=False)
+        self.assertGreaterEqual(len(fitted_indexes), 2)
+        validation_by_fold = {}
+        for row in predictor.validation_predictions:
+            validation_by_fold.setdefault(row["Fold"], []).append(row["Prediction_Date"])
+        for (fold_number, fitted_index) in enumerate(fitted_indexes, start=1):
+            first_test_date = min(validation_by_fold[fold_number])
+            last_label_end = predictor.df.loc[fitted_index, "Target_Next_Date"].max()
+            self.assertLessEqual(last_label_end, first_test_date)
+
+    def test_five_session_validation_targets_do_not_overlap(self):
+        predictor = PricePredictor(self.prices, model_type="ridge", horizon=5)
+        predictor._prepare_features()
+        data = predictor.df.dropna(subset=["Target_Next_Return"] + predictor.features)
+        with patch.object(predictor, "_new_model", side_effect=lambda *a, **k: _ZeroModel()):
+            predictor._walk_forward_validate(data, use_xgb=False)
+        positions = [self.index.get_loc(row["Prediction_Date"]) for row in predictor.validation_predictions]
+        self.assertTrue(all(b - a >= 5 for a, b in zip(positions, positions[1:])))
+
+
+class _ZeroModel:
+    def fit(self, x, y):
+        return self
+
+    def predict(self, x):
+        return np.zeros(len(x))
+
+
+class TestEventFeatures(unittest.TestCase):
+    def setUp(self):
+        self.index = pd.bdate_range("2026-01-01", periods=12)
+        self.prices = pd.DataFrame({"Close": np.arange(12) + 100}, index=self.index)
+
+    def test_event_is_lagged_one_session(self):
+        events = pd.DataFrame([{
+            "row_type": "event", "available_at": "2026-01-05T15:00:00Z",
+            "impact_scope": "global", "event_type": "central bank surprise",
+            "direction": "negative", "severity": 5,
+            "classification_confidence": 0.9,
+        }])
+        featured = attach_event_features(self.prices, events, "AAPL", "us")
+        self.assertEqual(featured.loc["2026-01-05", "Event_Global_Count"], 0)
+        self.assertEqual(featured.loc["2026-01-06", "Event_Global_Count"], 1)
+        self.assertLess(featured.loc["2026-01-06", "Event_Global_Signed"], 0)
+
+    def test_future_available_event_is_not_used_early(self):
+        events = pd.DataFrame([{
+            "row_type": "event", "available_at": "2026-02-01T15:00:00Z",
+            "impact_scope": "global", "event_type": "future event", "severity": 5,
+            "classification_confidence": 1, "direction": "positive",
+        }])
+        featured = attach_event_features(self.prices, events, "AAPL", "us")
+        self.assertEqual(featured.filter(like="Event_").to_numpy().sum(), 0)
+
+    def test_issuer_event_does_not_leak_to_unaffected_ticker(self):
+        events = pd.DataFrame([{
+            "row_type": "event", "available_at": "2026-01-05T12:00:00Z",
+            "impact_scope": "issuer", "query_ticker": "AAPL",
+            "event_type": "earnings warning", "severity": 4,
+            "classification_confidence": 1, "direction": "negative",
+        }])
+        aapl = attach_event_features(self.prices, events, "AAPL", "us")
+        msft = attach_event_features(self.prices, events, "MSFT", "us")
+        self.assertGreater(aapl.Event_Issuer_Count.sum(), 0)
+        self.assertEqual(msft.Event_Issuer_Count.sum(), 0)
+
+    def test_incomplete_feed_does_not_mark_observed_coverage(self):
+        events = pd.DataFrame([{
+            "row_type": "coverage", "available_at": "2026-01-05T12:00:00Z",
+            "query_ticker": "AAPL", "coverage_complete": False,
+        }])
+        featured = attach_event_features(self.prices, events, "AAPL", "us")
+        self.assertEqual(featured.News_Feed_Available.sum(), 0)
+
+    def test_complete_feed_marks_only_queried_ticker(self):
+        events = pd.DataFrame([{
+            "row_type": "coverage", "available_at": "2026-01-05T12:00:00Z",
+            "query_ticker": "AAPL", "coverage_complete": True,
+        }])
+        aapl = attach_event_features(self.prices, events, "AAPL", "us")
+        msft = attach_event_features(self.prices, events, "MSFT", "us")
+        self.assertEqual(aapl.News_Feed_Available.sum(), 1)
+        self.assertEqual(msft.News_Feed_Available.sum(), 0)
+
+
+class TestNewsCapture(unittest.TestCase):
+    @staticmethod
+    def _articles(*titles):
+        return pd.DataFrame([
+            {"Title": title, "Date": "2026-01-05T12:00:00Z",
+             "Link": f"https://example.test/{i}", "Publisher": "test"}
+            for i, title in enumerate(titles)
+        ])
+
+    @staticmethod
+    def _analysis(title):
+        return {
+            "event_detected": True, "event_type": "earnings announcement",
+            "category": "company", "impact_scope": "issuer",
+            "named_entities": ["Example Co"], "affected_tickers": ["AAPL"],
+            "affected_sectors": [], "countries": ["US"], "direction": "positive",
+            "severity": 3, "classification_confidence": 0.8,
+        }
+
+    def test_capture_writes_timestamps_and_coverage(self):
+        FakeNewsFetcher.articles = self._articles("Headline A")
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as temp_dir:
+            output = os.path.join(temp_dir, "events.csv")
+            with patch.object(capture_news_events, "NewsFetcher", FakeNewsFetcher), \
+                 patch.object(capture_news_events, "analyze_news_event", self._analysis), \
+                 patch.object(capture_news_events.time, "sleep"):
+                records = capture_news_events.capture_events(["AAPL"], 1, output)
+            saved = pd.read_csv(output)
+        event = saved.loc[saved.row_type == "event"].iloc[0]
+        coverage = saved.loc[saved.row_type == "coverage"].iloc[0]
+        self.assertTrue(pd.notna(pd.to_datetime(event.available_at, utc=True)))
+        self.assertGreaterEqual(
+            pd.to_datetime(event.available_at, utc=True),
+            pd.to_datetime(event.first_seen_at, utc=True),
+        )
+        self.assertTrue(bool(coverage.coverage_complete))
+        self.assertEqual(len(records), 2)
+
+    def test_gemini_error_keeps_partial_archive_and_incomplete_coverage(self):
+        FakeNewsFetcher.articles = self._articles("Headline A", "Headline B")
+        def fail_second(title):
+            if title == "Headline B":
+                raise RuntimeError("quota exhausted")
+            return self._analysis(title)
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as temp_dir:
+            output = os.path.join(temp_dir, "events.csv")
+            with patch.object(capture_news_events, "NewsFetcher", FakeNewsFetcher), \
+                 patch.object(capture_news_events, "analyze_news_event", fail_second), \
+                 patch.object(capture_news_events.time, "sleep"):
+                capture_news_events.capture_events(["AAPL"], 5, output)
+            saved = pd.read_csv(output)
+        self.assertEqual((saved.row_type == "event").sum(), 1)
+        coverage = saved.loc[saved.row_type == "coverage"].iloc[0]
+        self.assertFalse(bool(coverage.coverage_complete))
+
+    def test_max_new_caps_api_calls(self):
+        FakeNewsFetcher.articles = self._articles("Headline A", "Headline B", "Headline C")
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as temp_dir:
+            output = os.path.join(temp_dir, "events.csv")
+            with patch.object(capture_news_events, "NewsFetcher", FakeNewsFetcher), \
+                 patch.object(capture_news_events, "analyze_news_event", side_effect=self._analysis) as analyze, \
+                 patch.object(capture_news_events.time, "sleep"):
+                capture_news_events.capture_events(["AAPL"], 1, output)
+            self.assertEqual(analyze.call_count, 1)
+
+    def test_all_news_sources_unavailable_returns_clear_failure(self):
+        class UnavailableFetcher(FakeNewsFetcher):
+            status = "unavailable"
+
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as temp_dir:
+            output = os.path.join(temp_dir, "events.csv")
+            with patch.object(capture_news_events, "NewsFetcher", UnavailableFetcher):
+                with self.assertRaisesRegex(RuntimeError, "Hiçbir haber kaynağına erişilemedi"):
+                    capture_news_events.capture_events(["AAPL"], 1, output)
+            self.assertFalse(os.path.exists(output))
+
+
+if __name__ == "__main__":
+    unittest.main()

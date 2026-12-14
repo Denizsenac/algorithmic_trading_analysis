@@ -27,6 +27,7 @@ def capture_events(tickers, max_new, output):
     records = []
     seen = set(known_ids)
     new_classifications = 0
+    available_feeds = 0
 
     for ticker in tickers:
         fetcher = NewsFetcher(ticker)
@@ -34,6 +35,8 @@ def capture_events(tickers, max_new, output):
         if fetcher.last_fetch_status != "ok":
             print(f"[{ticker}] Coverage not recorded: news feed unavailable.")
             continue
+        available_feeds += 1
+        now = datetime.now(timezone.utc).isoformat()
         coverage_complete = True
         for _, article in news.iterrows():
             if new_classifications >= max_new:
@@ -49,7 +52,14 @@ def capture_events(tickers, max_new, output):
             if event_id in seen:
                 continue
 
-            analysis = analyze_news_event(title)
+            try:
+                analysis = analyze_news_event(title)
+            except Exception as exc:
+                # Stop on provider/quota errors; still persist earlier successes.
+                coverage_complete = False
+                print(f"[{ticker}] Gemini classification failed; keeping partial archive: {exc}")
+                break
+            available_at = datetime.now(timezone.utc).isoformat()
             event_type = str(analysis.get("event_type", "other")).strip().casefold()
             group_parts = [
                 str(analysis.get("category", "other")).casefold(),
@@ -70,7 +80,7 @@ def capture_events(tickers, max_new, output):
                 "public_at": public_at.isoformat(),
                 # Since we first read it now, it was not usable by this app earlier.
                 "first_seen_at": now,
-                "available_at": now,
+                "available_at": available_at,
                 "market": "bist" if ticker.endswith(".IS") else "us",
                 "query_ticker": ticker.upper(),
                 "event_detected": bool(analysis.get("event_detected", True)),
@@ -127,6 +137,11 @@ def capture_events(tickers, max_new, output):
         updated = pd.concat([existing, pd.DataFrame(records)], ignore_index=True)
         updated.drop_duplicates(subset=["event_id"], keep="first", inplace=True)
         updated.to_csv(output, index=False, encoding="utf-8-sig")
+    elif available_feeds == 0:
+        raise RuntimeError(
+            "Hiçbir haber kaynağına erişilemedi; kayıt oluşturulmadı. "
+            "İnternet bağlantısını ve Yahoo/Google News erişimini kontrol et."
+        )
     print(f"Added {len(records)} new event records to {output}")
     return records
 
@@ -138,7 +153,10 @@ def main():
                         help="Maximum Gemini classifications this run")
     parser.add_argument("--output", default="news_events.csv")
     args = parser.parse_args()
-    capture_events([ticker.upper() for ticker in args.tickers], args.max_new, args.output)
+    try:
+        capture_events([ticker.upper() for ticker in args.tickers], args.max_new, args.output)
+    except RuntimeError as exc:
+        parser.exit(1, f"Hata: {exc}\n")
 
 
 if __name__ == "__main__":
