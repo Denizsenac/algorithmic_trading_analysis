@@ -41,12 +41,16 @@ class TestDirectionBenchmark(unittest.TestCase):
     def test_walk_forward_purges_and_separates_five_session_labels(self):
         FakeDirectionalModel.fitted_indexes = []
         with patch("benchmark_direction.build_classifiers", return_value={"fake": FakeDirectionalModel()}):
-            rows = walk_forward_direction(self.data, "TEST", 5)
+            rows = walk_forward_direction(self.data, "TEST", 5, initial_train_sessions=80)
         predictions = pd.DataFrame(rows)
         model_rows = predictions[predictions.Model == "fake"].sort_values("Prediction_Date")
         positions = self.data.index.get_indexer(pd.to_datetime(model_rows.Prediction_Date))
         self.assertGreater(len(model_rows), 10)
         self.assertTrue(all(b - a >= 5 for a, b in zip(positions, positions[1:])))
+        self.assertTrue(
+            (pd.to_datetime(model_rows.Training_Label_Cutoff_Date)
+             <= pd.to_datetime(model_rows.Prediction_Date)).all()
+        )
 
         for fold, train_index in enumerate(FakeDirectionalModel.fitted_indexes, start=1):
             fold_dates = model_rows.loc[model_rows.Fold == fold, "Prediction_Date"]

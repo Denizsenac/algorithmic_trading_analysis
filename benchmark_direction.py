@@ -31,6 +31,10 @@ def parse_args():
     )
     parser.add_argument("--tickers", nargs="+", default=DEFAULT_TICKERS)
     parser.add_argument("--horizons", nargs="+", type=int, choices=(1, 5), default=(1, 5))
+    parser.add_argument(
+        "--initial-train-sessions", type=int, default=252,
+        help="Başlangıç eğitimi için gereken geçmiş işlem seansı (varsayılan: 1 yıl)",
+    )
     parser.add_argument("--summary-output", default="direction_benchmark_5y_summary.csv")
     parser.add_argument("--predictions-output", default="direction_benchmark_5y_oof.csv")
     return parser.parse_args()
@@ -47,13 +51,13 @@ def build_classifiers(y_train):
             LogisticRegression(class_weight="balanced", max_iter=2000, random_state=42),
         ),
         "random_forest_balanced": RandomForestClassifier(
-            n_estimators=250, max_depth=5, min_samples_leaf=10,
+            n_estimators=80, max_depth=5, min_samples_leaf=10,
             class_weight="balanced_subsample", random_state=42, n_jobs=1,
         ),
     }
     if XGBClassifier is not None:
         models["xgboost_classifier"] = XGBClassifier(
-            objective="binary:logistic", eval_metric="logloss", n_estimators=150,
+            objective="binary:logistic", eval_metric="logloss", n_estimators=50,
             max_depth=2, learning_rate=0.025, min_child_weight=8,
             subsample=0.8, colsample_bytree=0.8,
             reg_alpha=0.1, reg_lambda=5.0,
@@ -63,8 +67,14 @@ def build_classifiers(y_train):
     return models
 
 
-def walk_forward_direction(data, ticker, horizon):
-    """Return fold-wise predictions using purged expanding chronological folds."""
+def walk_forward_direction(data, ticker, horizon, initial_train_sessions=252):
+    """Refit at each forecast origin and predict only the next direction.
+
+    The first `initial_train_sessions` are reserved for initial training. Every
+    later prediction gets a fresh expanding training set and purges labels that
+    have not ended by that prediction date. Five-session origins are spaced by
+    five source sessions so their target windows do not overlap.
+    """
     predictor = PricePredictor(data, model_type="ridge", horizon=horizon)
     predictor._prepare_features()
     # Keep this first classifier experiment strictly price/market based.
@@ -78,34 +88,27 @@ def walk_forward_direction(data, ticker, horizon):
     if n < 50:
         return []
 
-    first_test = max(40, int(n * 0.65))
-    average_fold = int(np.ceil((n - first_test) / 5))
-    test_size = max(horizon, int(np.ceil(average_fold / horizon) * horizon))
+    first_test = max(40, int(initial_train_sessions))
+    if n <= first_test:
+        return []
     records = []
     last_test_source_position = None
     fold = 0
-    for start in range(first_test, n, test_size):
-        end = min(start + test_size, n)
-        validation_start = clean.index[start]
-        train = clean.iloc[:start]
+    for position in range(first_test, n):
+        source_position = int(clean.iloc[position]["_Source_Position"])
+        if (
+            last_test_source_position is not None
+            and source_position - last_test_source_position < horizon
+        ):
+            continue
+        validation_start = clean.index[position]
+        train = clean.iloc[:position]
         train = train[train["Target_Next_Date"] <= validation_start]
         if len(train) < 30 or train["Target_Up"].nunique() < 2:
             continue
         fold += 1
-
-        test_positions = []
-        for position in range(start, end):
-            source_position = int(clean.iloc[position]["_Source_Position"])
-            if (
-                last_test_source_position is None
-                or source_position - last_test_source_position >= horizon
-            ):
-                test_positions.append(position)
-                last_test_source_position = source_position
-        if not test_positions:
-            continue
-
-        test = clean.iloc[test_positions]
+        last_test_source_position = source_position
+        test = clean.iloc[[position]]
         x_train, y_train = train[features], train["Target_Up"]
         x_test, y_test = test[features], test["Target_Up"].to_numpy()
         train_majority = int(y_train.mean() >= 0.5)
@@ -127,9 +130,16 @@ def walk_forward_direction(data, ticker, horizon):
                     "Model": model_name,
                     "Prediction_Date": test.index[row_index],
                     "Target_Date": row["Target_Next_Date"],
+                    "Training_Samples": len(train),
+                    "Training_Label_Cutoff_Date": train["Target_Next_Date"].max(),
                     "Actual_Up": int(y_test[row_index]),
                     "Predicted_Up": int(predicted_up[row_index]),
                 })
+        if fold % 100 == 0:
+            print(
+                f"[{ticker}] {horizon} seans: {fold} ardışık tahmin tamamlandı "
+                f"(son tahmin {validation_start:%Y-%m-%d})."
+            )
     return records
 
 
@@ -182,7 +192,7 @@ def summarize_direction_predictions(predictions):
     )
 
 
-async def run_benchmark(tickers, horizons):
+async def run_benchmark(tickers, horizons, initial_train_sessions=252):
     _, bist_index = await fetch_prices("XU100.IS")
     _, us_market = await fetch_prices("SPY")
     if bist_index.empty or us_market.empty:
@@ -209,14 +219,17 @@ async def run_benchmark(tickers, horizons):
         data = add_market_returns(data, reference)
         for horizon in horizons:
             print(f"[{ticker}] {horizon} seans yön testi hazırlanıyor.")
-            rows.extend(walk_forward_direction(data, ticker, horizon))
+            rows.extend(walk_forward_direction(
+                data, ticker, horizon, initial_train_sessions=initial_train_sessions
+            ))
     return pd.DataFrame(rows)
 
 
 def main():
     args = parse_args()
     predictions = asyncio.run(run_benchmark(
-        [ticker.upper() for ticker in args.tickers], args.horizons
+        [ticker.upper() for ticker in args.tickers], args.horizons,
+        args.initial_train_sessions,
     ))
     if predictions.empty:
         raise SystemExit(

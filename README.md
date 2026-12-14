@@ -229,7 +229,7 @@ Set-Location "C:\Users\Deniz Sena\algorithmic_trading_analysis"
 python .\benchmark_direction.py --horizons 1 5
 ```
 
-The summary reports accuracy, balanced accuracy, up/down recall, and the share of up predictions. Balanced accuracy is the key direction metric when a model overpredicts one class. This experiment needs live 5-year price data and does not include historical news, which is not currently archived.
+The first 252 sessions are the initial training window by default. After that, the model is refit at each forecast origin with all labels available up to that date and predicts only the next direction. For five-session forecasts, origins are spaced five trading sessions apart to avoid overlapping outcomes. The summary reports accuracy, balanced accuracy, up/down recall, and the share of up predictions. Balanced accuracy is the key direction metric when a model overpredicts one class. This experiment needs live 5-year price data and does not include historical news, which is not currently archived.
 
 The code-only regression suite (no market download/API quota) can be run with:
 
