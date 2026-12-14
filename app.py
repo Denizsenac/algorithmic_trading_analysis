@@ -568,9 +568,31 @@ if final_dataset is None or final_dataset.empty:
     st.error(f"[{target_ticker}] için yeterli fiyat verisi alınamadı.")
     st.stop()
 
+# Predictor çıktısı sadece son-bar karar özetinde kullanılır. Geçmiş barlara
+# kopyalanmadığı için geriye dönük backtest'e gelecek bilgisi sızdırmaz.
+latest_event = st.session_state.get(f"latest_event_analysis:{target_ticker}", {})
+predictor = PricePredictor(final_dataset)
+predicted_price, target_date = predictor.train_and_predict()
+latest_return_forecast = getattr(predictor, "predicted_target_return", None)
+validation = predictor.validation_metrics or {}
+model_active = (
+    predictor.model_type != "Zero-Return Baseline"
+    and int(validation.get("samples", 0)) >= 30
+    and validation.get("mae", float("inf")) < validation.get("zero_return_mae", float("inf"))
+    and validation.get("directional_accuracy") is not None
+    and validation.get("directional_accuracy", 0.0) >= 0.50
+)
+
 # Hesaplama Motorları
-engine = StrategyEngine(final_dataset)
+engine = StrategyEngine(
+    final_dataset,
+    ticker=target_ticker,
+    predicted_return=latest_return_forecast,
+    model_active=model_active,
+    latest_event=latest_event,
+)
 strategy_results = engine.generate_signals()
+latest_decision = engine.evaluate_latest_decision()
 
 simulator = Backtester(
     strategy_results,
@@ -580,9 +602,6 @@ simulator = Backtester(
 )
 final_value, roi = simulator.run_simulation()
 metrics = simulator.metrics
-
-predictor = PricePredictor(strategy_results)
-predicted_price, target_date = predictor.train_and_predict()
 
 last_actual_date = strategy_results.index[-1]
 last_actual_price = float(strategy_results.iloc[-1]['Close'])
@@ -701,6 +720,18 @@ with tab_bt:
         st.info("Bu periyotta henüz kapanmış işlem bulunmuyor.")
 
 with tab_ai:
+    st.markdown("##### 🧭 Son Gün İçin Hibrit Karar Özeti")
+    decision_col, ml_col, event_col = st.columns(3)
+    decision_col.metric("Karar adayı", latest_decision["action"])
+    ml_col.metric("ML katmanı", "Aktif" if latest_decision["ml_active"] else "Devre dışı")
+    event_col.metric("Haber olayı", "Eşleşti" if latest_decision["event_applies"] else "Etkisiz")
+    st.caption(latest_decision["reason"])
+    st.caption(latest_decision["event_reason"])
+    st.info(
+        "Bu özet yalnızca son gün için açıklayıcı bir karar adayıdır; geçmiş backtest'e, "
+        "emir iletimine veya pozisyon yönetimine uygulanmaz. Model, yeterli walk-forward "
+        "örneğiyle sıfır-getiri MAE'sini ve yön doğruluğu eşiğini geçmezse oy kullanmaz."
+    )
     st.markdown("##### 🔍 Model Hangi Göstergelere Ağırlık Verdi?")
     st.caption(f"Kullanılan model: {predictor.model_type or 'Model çalıştırılmadı'}. Özellik önemleri nedensellik göstermez.")
     if getattr(predictor, 'selection_note', None):
@@ -772,17 +803,29 @@ with tab_news:
             try:
                 with st.spinner("Haber olayı yapılandırılıyor..."):
                     event_analysis = analyze_news_event(event_text)
-                st.json(event_analysis)
-                st.caption(
-                    "Olay türü sabit listeye bağlı değildir. Şiddet ve yön, metinden "
-                    "çıkarılan ilk yorumdur; gerçek fiyat etkisi ayrıca ölçülmelidir."
-                )
+                st.session_state[f"latest_event_analysis:{target_ticker}"] = event_analysis
+                st.rerun()
             except Exception as exc:
                 st.error(
                     "Gemini analizi tamamlanamadı. API anahtarını, model adını, "
                     "ücretsiz kota durumunu ve internet bağlantısını kontrol et."
                 )
                 st.caption(f"Hata türü: {type(exc).__name__}")
+
+    current_event_analysis = st.session_state.get(
+        f"latest_event_analysis:{target_ticker}"
+    )
+    if current_event_analysis:
+        st.markdown("##### Son olay sınıflandırması")
+        st.json(current_event_analysis)
+        st.caption(
+            "Olay yönü/şiddeti metinden çıkarılan ilk sınıflandırmadır, ölçülmüş fiyat etkisi değildir. "
+            "Karar özetinde yalnızca güveni en az 0.65, şiddeti en az 4 ve sembol/piyasa kapsamı "
+            "eşleşen olaylar dikkate alınır."
+        )
+        if st.button("Bu hisse için olay analizini temizle", key="clear_news_event"):
+            del st.session_state[f"latest_event_analysis:{target_ticker}"]
+            st.rerun()
 
     if news_df is not None and not news_df.empty:
         dp = DataProcessor(raw_prices, news_df)

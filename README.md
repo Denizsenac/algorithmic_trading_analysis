@@ -167,6 +167,14 @@ Choose a smaller ticker set or custom output paths with `--tickers`, `--output`,
 
 The app's `auto` mode no longer assumes XGBoost is best just because it is installed. It selects an ML candidate only if its walk-forward MAE improves on the zero-return baseline by at least 1% and it beats that baseline in at least 60% of the validation blocks; otherwise it forecasts no change. The same validation blocks are used for this choice, so these displayed metrics are model-selection evidence, not an independent test. A future forward paper-prediction period is still needed for independent confirmation.
 
+### Latest-bar hybrid decision summary
+
+The terminal displays a separate advisory decision for the latest bar using the technical/sentiment signal, the next-session return forecast, and an optional Gemini event classification. The ML layer only gets a vote when it has at least 30 walk-forward forecasts, beats the zero-return MAE, and reaches at least 50% directional accuracy. A configurable `StrategyEngine` threshold (default `0.004`, or 0.4% gross predicted return) filters tiny forecasts; it is not a transaction-cost estimate.
+
+An event can affect this summary only when Gemini reports confidence of at least 0.65, severity of at least 4, a clear positive/negative direction, and a scope that matches the ticker or its market. A matching severe negative event can block a BUY and return HOLD; it does not force a SELL because the app does not know whether a user owns the stock. Positive news can support an existing BUY but cannot create one on its own. Conflicting technical and qualified ML directions produce HOLD. The Gemini analysis remains an uncalibrated text classification, not measured price impact.
+
+This latest-bar summary is deliberately kept out of historical backtests and does not send orders. The backtest continues to use only information available along its historical signal series. The current event archive is too small and recent to train a reliable event-only return model. Training only on event dates would answer the conditional question “what happens on event days?” and would not replace the regular daily direction forecast. Keep event studies as a separate experiment until enough timestamped, source-backed events and resolved market outcomes have accumulated.
+
 ### Pooled versus per-ticker learning
 
 To check whether stocks in the same market can teach a shared model useful patterns, run one market at a time:
