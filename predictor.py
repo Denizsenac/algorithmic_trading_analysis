@@ -5,8 +5,10 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 from pandas.tseries.offsets import BDay
-from sklearn.linear_model import Ridge
+from sklearn.linear_model import ElasticNet, Ridge
 from sklearn.metrics import mean_absolute_error, mean_squared_error
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 try:
     from xgboost import XGBRegressor
@@ -35,6 +37,7 @@ class PricePredictor:
         )
         self.feature_importance = {}
         self.validation_metrics = {}
+        self.validation_predictions = []
         self.best_params = {}
 
     def _prepare_features(self):
@@ -65,6 +68,7 @@ class PricePredictor:
 
         # All predictors are known at t; target is the close-to-close return at t+1.
         self.df["Target_Next_Return"] = self.df["Close"].pct_change().shift(-1)
+        self.df["Target_Next_Date"] = pd.Series(self.df.index, index=self.df.index).shift(-1)
 
     @staticmethod
     def _make_xgb(params=None):
@@ -82,8 +86,21 @@ class PricePredictor:
             random_state=42, n_jobs=1, verbosity=0,
         )
 
-    def _new_model(self, use_xgb, params=None):
-        return self._make_xgb(params) if use_xgb else Ridge(alpha=1.0)
+    def _new_model(self, use_xgb, params=None, scaled_ridge=False, use_elasticnet=False):
+        if use_xgb:
+            return self._make_xgb(params)
+        if scaled_ridge:
+            alpha = params.get("alpha", 1.0) if params else 1.0
+            return make_pipeline(StandardScaler(), Ridge(alpha=alpha))
+        if use_elasticnet:
+            settings = {"alpha": 0.01, "l1_ratio": 0.5}
+            if params:
+                settings.update(params)
+            return make_pipeline(
+                StandardScaler(),
+                ElasticNet(**settings, max_iter=10000, tol=1e-4, random_state=42),
+            )
+        return Ridge(alpha=1.0)
 
     def _tune_xgb(self, data):
         """Choose a small parameter set on a chronological tail of training data."""
@@ -110,7 +127,37 @@ class PricePredictor:
             scores.append(mean_absolute_error(valid_y, prediction))
         return candidates[int(np.argmin(scores))].copy()
 
-    def _walk_forward_validate(self, data, use_xgb):
+    def _tune_elasticnet(self, data):
+        """Select regularization on a chronological tail inside the training fold."""
+        default = {"alpha": 0.01, "l1_ratio": 0.5}
+        if len(data) < 80:
+            return default
+        split = max(50, int(len(data) * 0.8))
+        if len(data) - split < 15:
+            return default
+        candidates = [
+            {"alpha": 0.001, "l1_ratio": 0.25},
+            {"alpha": 0.005, "l1_ratio": 0.25},
+            {"alpha": 0.01, "l1_ratio": 0.25},
+            {"alpha": 0.005, "l1_ratio": 0.75},
+            {"alpha": 0.01, "l1_ratio": 0.75},
+            {"alpha": 0.05, "l1_ratio": 0.75},
+        ]
+        train_x = data.iloc[:split][self.features]
+        train_y = data.iloc[:split]["Target_Next_Return"]
+        valid_x = data.iloc[split:][self.features]
+        valid_y = data.iloc[split:]["Target_Next_Return"]
+        scores = []
+        for params in candidates:
+            candidate = self._new_model(False, params, use_elasticnet=True)
+            candidate.fit(train_x, train_y)
+            prediction = candidate.predict(valid_x)
+            scores.append(mean_absolute_error(valid_y, prediction))
+        return candidates[int(np.argmin(scores))].copy()
+
+    def _walk_forward_validate(
+        self, data, use_xgb, scaled_ridge=False, use_elasticnet=False
+    ):
         """Evaluate expanding chronological folds; never shuffle market observations."""
         n = len(data)
         if n < 50:
@@ -118,17 +165,42 @@ class PricePredictor:
         first_test = max(40, int(n * 0.65))
         test_size = max(1, (n - first_test) // 5)
         predictions, actuals = [], []
+        prediction_rows = []
+        fold = 0
         for start in range(first_test, n, test_size):
             end = min(start + test_size, n)
             if start < 30 or end <= start:
                 continue
-            params = self._tune_xgb(data.iloc[:start]) if use_xgb else None
-            model = self._new_model(use_xgb, params)
+            fold += 1
+            if use_xgb:
+                params = self._tune_xgb(data.iloc[:start])
+            elif use_elasticnet:
+                params = self._tune_elasticnet(data.iloc[:start])
+            else:
+                params = None
+            model = self._new_model(
+                use_xgb, params, scaled_ridge=scaled_ridge,
+                use_elasticnet=use_elasticnet,
+            )
             model.fit(data.iloc[:start][self.features], data.iloc[:start]["Target_Next_Return"])
-            predictions.extend(model.predict(data.iloc[start:end][self.features]).tolist())
-            actuals.extend(data.iloc[start:end]["Target_Next_Return"].tolist())
+            fold_predictions = model.predict(data.iloc[start:end][self.features]).tolist()
+            fold_actuals = data.iloc[start:end]["Target_Next_Return"].tolist()
+            predictions.extend(fold_predictions)
+            actuals.extend(fold_actuals)
+            for position, actual, prediction in zip(
+                range(start, end), fold_actuals, fold_predictions
+            ):
+                row = data.iloc[position]
+                prediction_rows.append({
+                    "Prediction_Date": data.index[position],
+                    "Target_Date": row["Target_Next_Date"],
+                    "Fold": fold,
+                    "Actual_Return": float(actual),
+                    "Predicted_Return": float(prediction),
+                })
         if not actuals:
             return
+        self.validation_predictions = prediction_rows
         self.validation_metrics = {
             "samples": len(actuals),
             "mae": float(mean_absolute_error(actuals, predictions)),
@@ -138,6 +210,93 @@ class PricePredictor:
             "zero_return_rmse": float(np.sqrt(mean_squared_error(actuals, np.zeros(len(actuals))))),
             "method": "expanding walk-forward",
         }
+
+    def _train_auto(self, last_price, target_date):
+        """Use a model only when chronological validation clears a conservative bar."""
+        candidates = ["ridge", "ridge_scaled", "elasticnet"]
+        training_data = self.df.dropna(
+            subset=["Target_Next_Return"] + self.features
+        )
+        if XGBRegressor is not None and len(training_data) >= 60:
+            candidates.append("xgboost")
+
+        evaluated = []
+        for name in candidates:
+            candidate = PricePredictor(self.df, model_type=name)
+            forecast, _ = candidate.train_and_predict()
+            if candidate.validation_metrics and candidate.validation_predictions:
+                evaluated.append((name, candidate, forecast))
+
+        if not evaluated:
+            self.model_type = "Zero-Return Baseline"
+            self.selection_note = "Yeterli walk-forward doğrulama yok; nötr tahmin kullanıldı."
+            return last_price, target_date
+
+        reference = evaluated[0][1].validation_metrics
+        baseline_mae = reference["zero_return_mae"]
+        baseline_rmse = reference["zero_return_rmse"]
+        accepted = []
+        for name, candidate, forecast in evaluated:
+            metrics = candidate.validation_metrics
+            rows = candidate.validation_predictions
+            folds = sorted({row["Fold"] for row in rows})
+            winning_folds = 0
+            for fold in folds:
+                fold_rows = [row for row in rows if row["Fold"] == fold]
+                fold_actuals = np.array([row["Actual_Return"] for row in fold_rows])
+                fold_predictions = np.array([row["Predicted_Return"] for row in fold_rows])
+                model_mae = mean_absolute_error(fold_actuals, fold_predictions)
+                zero_mae = mean_absolute_error(fold_actuals, np.zeros(len(fold_actuals)))
+                winning_folds += model_mae < zero_mae
+
+            relative_improvement = (
+                (baseline_mae - metrics["mae"]) / baseline_mae
+                if baseline_mae else 0.0
+            )
+            required_wins = int(np.ceil(len(folds) * 0.6))
+            if (
+                relative_improvement >= 0.01
+                and len(folds) >= 3
+                and winning_folds >= required_wins
+            ):
+                accepted.append((metrics["mae"], name, candidate, forecast))
+
+        if accepted:
+            _, selected_name, selected, forecast = min(accepted, key=lambda item: item[0])
+            self.__dict__.update(selected.__dict__)
+            self.requested_model = "auto"
+            self.selected_model = selected_name
+            self.selection_note = (
+                "Model, walk-forward doğrulama bloklarının en az %60'ında "
+                "sıfır-getiri referansını geçti ve toplam MAE'yi en az %1 düşürdü. "
+                "Bu doğrulama seçimde kullanıldığı için bağımsız test sonucu değildir."
+            )
+            return forecast, target_date
+
+        self.validation_metrics = {
+            "samples": reference["samples"],
+            "mae": baseline_mae,
+            "rmse": baseline_rmse,
+            "directional_accuracy": None,
+            "zero_return_mae": baseline_mae,
+            "zero_return_rmse": baseline_rmse,
+            "method": reference["method"],
+        }
+        self.validation_predictions = [
+            {**row, "Predicted_Return": 0.0}
+            for row in evaluated[0][1].validation_predictions
+        ]
+        self.model_type = "Zero-Return Baseline"
+        self.selected_model = "zero_return"
+        self.model = None
+        self.best_params = {}
+        self.feature_importance = {}
+        self.selection_note = (
+            "Hiçbir ML adayı, sıfır-getiri tahminini en az %1 MAE farkıyla "
+            "ve doğrulama bloklarının en az %60'ında geçemedi; nötr tahmin kullanıldı. "
+            "Bu doğrulama seçimde kullanıldığı için bağımsız test sonucu değildir."
+        )
+        return last_price, target_date
 
     def train_and_predict(self):
         """Return (predicted next-session close, target date)."""
@@ -153,22 +312,57 @@ class PricePredictor:
         if int((training_data["Sentiment_Score"] != 0.0).sum()) < 5:
             self.features.remove("Sentiment_Score")
 
-        use_xgb = XGBRegressor is not None and len(training_data) >= 60
-        if self.requested_model == "ridge":
+        requested_model = str(self.requested_model).lower()
+        if requested_model == "auto":
+            return self._train_auto(last_price, target_date)
+
+        scaled_ridge = requested_model == "ridge_scaled"
+        use_elasticnet = requested_model == "elasticnet"
+        use_xgb = (
+            XGBRegressor is not None and len(training_data) >= 60
+            and requested_model not in {"ridge", "ridge_scaled", "elasticnet"}
+        )
+        if requested_model == "ridge":
             use_xgb = False
-        elif self.requested_model == "xgboost" and XGBRegressor is None:
+        elif requested_model == "ridge_scaled":
+            use_xgb = False
+        elif requested_model == "elasticnet":
+            use_xgb = False
+        elif requested_model == "xgboost" and XGBRegressor is None:
             print("XGBoost is unavailable; falling back to Ridge.")
-        elif self.requested_model == "xgboost" and len(training_data) < 60:
+        elif requested_model == "xgboost" and len(training_data) < 60:
             print("Not enough observations for XGBoost; falling back to Ridge.")
 
-        self.model_type = "XGBoost" if use_xgb else "Ridge"
-        self._walk_forward_validate(training_data, use_xgb)
-        self.best_params = self._tune_xgb(training_data) if use_xgb else {}
-        self.model = self._new_model(use_xgb, self.best_params)
+        self.model_type = (
+            "XGBoost" if use_xgb else "ElasticNet" if use_elasticnet else
+            "Ridge (scaled)" if scaled_ridge else "Ridge"
+        )
+        self._walk_forward_validate(
+            training_data, use_xgb, scaled_ridge=scaled_ridge,
+            use_elasticnet=use_elasticnet,
+        )
+        if use_xgb:
+            self.best_params = self._tune_xgb(training_data)
+        elif use_elasticnet:
+            self.best_params = self._tune_elasticnet(training_data)
+        else:
+            self.best_params = {}
+        self.model = self._new_model(
+            use_xgb, self.best_params, scaled_ridge=scaled_ridge,
+            use_elasticnet=use_elasticnet,
+        )
         self.model.fit(training_data[self.features], training_data["Target_Next_Return"])
 
         if use_xgb:
             self.feature_importance = dict(zip(self.features, self.model.feature_importances_))
+        elif scaled_ridge:
+            self.feature_importance = dict(zip(
+                self.features, self.model.named_steps["ridge"].coef_
+            ))
+        elif use_elasticnet:
+            self.feature_importance = dict(zip(
+                self.features, self.model.named_steps["elasticnet"].coef_
+            ))
         else:
             self.feature_importance = dict(zip(self.features, self.model.coef_))
 

@@ -86,7 +86,8 @@ algorithmic_trading_analysis/
 ├── Backtester.py          # Trade simulator with ATR Trailing Stop, Win Rate, and Max Drawdown
 ├── strategy_engine.py     # Hybrid signal generator (Dual-EMA, SMA20, RSI, Sentiment)
 ├── predictor.py           # XGBoost/Ridge return prediction and walk-forward validation
-├── benchmark_models.py    # Five-year cross-ticker Ridge/XGBoost benchmark (no news)
+├── benchmark_models.py    # Five-year Ridge/scaled-Ridge/ElasticNet/XGBoost benchmark (no news)
+├── benchmark_panel.py    # Pooled vs per-ticker ElasticNet experiment (no news)
 ├── event_intelligence.py # Source-backed political, macro, and market event records
 ├── llm_event_analyzer.py # Gemini open-vocabulary news event extraction
 ├── data_processor.py      # Technical indicator calculation, feature engineering & data alignment
@@ -154,13 +155,28 @@ python test_project.py
 
 ## 📈 Five-Year Model Benchmark
 
-Compare Ridge and XGBoost against a zero-return reference across 30 current BIST 30 constituents and a diversified selection of 30 Nasdaq-100 stocks. This command requests five years of daily prices from Yahoo Finance and skips symbols without at least five years of history. BIST stocks receive BIST 100 daily and five-day returns; US stocks receive SPY daily and five-day returns. News/NLP remains excluded. Models are trained separately per ticker and compared across the larger stock universe.
+Compare Ridge, standardized Ridge, tuned ElasticNet, and XGBoost against a zero-return reference across 30 current BIST 30 constituents and a diversified selection of 30 Nasdaq-100 stocks. This command requests five years of daily prices from Yahoo Finance and skips symbols without at least five years of history. BIST stocks receive BIST 100 daily and five-day returns; US stocks receive SPY daily and five-day returns. News/NLP remains excluded. Models are trained separately per ticker on the same expanding chronological folds. Scalers and ElasticNet parameter selection are fit only on each training prefix. The run saves aggregate metrics and date-level out-of-fold predictions for paired analysis.
 
 ```bash
 python benchmark_models.py
 ```
 
-Choose a smaller ticker set or a custom output path with `--tickers` and `--output`. Results are saved to `model_benchmark_5y_market_features.csv` and are excluded from Git; the previous price-only report remains in `model_benchmark_5y.csv`.
+Choose a smaller ticker set or custom output paths with `--tickers`, `--output`, and `--predictions-output`. Results are saved to `model_benchmark_5y_market_features.csv`; paired validation predictions are saved to `model_benchmark_5y_oof_predictions.csv`. Both generated files are excluded from Git; the previous price-only report remains in `model_benchmark_5y.csv`.
+
+The app's `auto` mode no longer assumes XGBoost is best just because it is installed. It selects an ML candidate only if its walk-forward MAE improves on the zero-return baseline by at least 1% and it beats that baseline in at least 60% of the validation blocks; otherwise it forecasts no change. The same validation blocks are used for this choice, so these displayed metrics are model-selection evidence, not an independent test. A future forward paper-prediction period is still needed for independent confirmation.
+
+### Pooled versus per-ticker learning
+
+To check whether stocks in the same market can teach a shared model useful patterns, run one market at a time:
+
+```bash
+python benchmark_panel.py --market bist
+python benchmark_panel.py --market us
+```
+
+This keeps the target and features fixed and compares pooled ElasticNet, a separate ElasticNet per ticker, and zero-return predictions on shared calendar folds. At each fold cutoff, training rows are included only when their next-session target has already resolved. Parameter selection uses an earlier chronological slice of the training data. The output summary and date-level predictions are excluded from Git. Treat the result as an experiment; keep a later forward period untouched before calling a model better.
+
+In the current exploratory run, pooled ElasticNet beat zero-return MAE on 2/29 eligible BIST tickers (median paired difference: +0.0168 percentage points, where positive is worse) and 16/28 eligible US tickers (−0.0013 percentage points, where negative is better). The US advantage is tiny and reversed in the last validation block; it is not evidence of a reliable trading edge. In the separate per-ticker comparison, zero-return remained best on 37/57 tickers, while ElasticNet was the strongest tested ML candidate but beat zero-return on only 15/57. These results support a cautious baseline fallback, not an unconditional model switch.
 
 ## 🗞️ Event Intelligence: First Increment
 

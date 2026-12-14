@@ -35,6 +35,8 @@ def parse_args():
                         help="Kıyaslanacak semboller (varsayılan: 30 BIST 30 + 30 Nasdaq-100 hissesi)")
     parser.add_argument("--output", default="model_benchmark_5y_market_features.csv",
                         help="CSV sonuç dosyası")
+    parser.add_argument("--predictions-output", default="model_benchmark_5y_oof_predictions.csv",
+                        help="Model seçimi için tarih bazlı walk-forward tahminleri CSV dosyası")
     return parser.parse_args()
 
 
@@ -66,10 +68,7 @@ def add_market_returns(stock_data, market_prices):
     return stock_data.join(aligned)
 
 
-async def run_benchmark(tickers):
-    if XGBRegressor is None:
-        raise RuntimeError("XGBoost bu Python ortamında kurulu değil. requirements.txt paketlerini yükleyin.")
-
+async def run_benchmark(tickers, return_predictions=False):
     # Download each market reference once, then reuse it across matching tickers.
     _, bist_index = await fetch_prices("XU100.IS")
     _, us_market = await fetch_prices("SPY")
@@ -81,6 +80,7 @@ async def run_benchmark(tickers):
     for ticker in tickers:
         fetched.append(await fetch_prices(ticker))
     records = []
+    prediction_records = []
     for ticker, prices in fetched:
         if prices is None or prices.empty:
             print(f"[{ticker}] Veri gelmedi, atlanıyor.")
@@ -106,10 +106,16 @@ async def run_benchmark(tickers):
 
         print(f"[{ticker}] {len(data)} fiyat satırı ile modeller değerlendiriliyor.")
         predictors = {}
-        for model_name in ("ridge", "xgboost"):
+        for model_name in ("ridge", "ridge_scaled", "elasticnet", "xgboost"):
             predictor = PricePredictor(data, model_type=model_name)
             predictor.train_and_predict()
-            if predictor.model_type.lower() != model_name:
+            expected_type = {
+                "ridge": "ridge",
+                "ridge_scaled": "ridge (scaled)",
+                "elasticnet": "elasticnet",
+                "xgboost": "xgboost",
+            }[model_name]
+            if predictor.model_type.lower() != expected_type:
                 print(f"[{ticker}] {model_name} seçilemedi ({predictor.model_type}), atlanıyor.")
                 continue
             predictors[model_name] = predictor
@@ -117,6 +123,8 @@ async def run_benchmark(tickers):
             if not metrics:
                 print(f"[{ticker}] {model_name} için yeterli walk-forward tahmini yok.")
                 continue
+            prediction_records.extend({"Ticker": ticker, "Model": model_name, **row}
+                                      for row in predictor.validation_predictions)
             records.append({
                 "Ticker": ticker,
                 "Model": model_name,
@@ -133,10 +141,12 @@ async def run_benchmark(tickers):
                 "XGB_Max_Depth": predictor.best_params.get("max_depth"),
                 "XGB_Learning_Rate": predictor.best_params.get("learning_rate"),
                 "XGB_N_Estimators": predictor.best_params.get("n_estimators"),
+                "ElasticNet_Alpha": predictor.best_params.get("alpha"),
+                "ElasticNet_L1_Ratio": predictor.best_params.get("l1_ratio"),
             })
 
         # Both models share the same chronological folds, so one baseline row per ticker.
-        reference = next(iter(predictors.values()), None)
+        reference = predictors.get("ridge") or predictors.get("ridge_scaled") or predictors.get("xgboost")
         if reference and reference.validation_metrics:
             metrics = reference.validation_metrics
             records.append({
@@ -151,27 +161,48 @@ async def run_benchmark(tickers):
                 "XGB_Max_Depth": None,
                 "XGB_Learning_Rate": None,
                 "XGB_N_Estimators": None,
+                "ElasticNet_Alpha": None,
+                "ElasticNet_L1_Ratio": None,
             })
-    return pd.DataFrame(records)
+            prediction_records.extend(
+                {
+                    "Ticker": ticker,
+                    "Model": "zero_return",
+                    **{**row, "Predicted_Return": 0.0},
+                }
+                for row in reference.validation_predictions
+            )
+    results = pd.DataFrame(records)
+    if return_predictions:
+        return results, pd.DataFrame(prediction_records)
+    return results
 
 
 def main():
     args = parse_args()
-    results = asyncio.run(run_benchmark([ticker.upper() for ticker in args.tickers]))
+    results, predictions = asyncio.run(
+        run_benchmark([ticker.upper() for ticker in args.tickers], return_predictions=True)
+    )
     if results.empty:
         print("Kıyaslama sonucu üretilemedi.")
         return
 
     results.to_csv(args.output, index=False, encoding="utf-8-sig")
+    if not predictions.empty:
+        predictions.to_csv(args.predictions_output, index=False, encoding="utf-8-sig")
     print("\nPiyasa getirileri eklenmiş hisse/model sonuçları (yüzdesel getiri puanı):")
     print(results.round(3).to_string(index=False))
-    model_summary = (results[results["Model"].isin(["ridge", "xgboost"])]
+    model_summary = (results[results["Model"].isin(
+                        ["ridge", "ridge_scaled", "elasticnet", "xgboost"]
+                     )]
                      .groupby("Model")["Improvement_vs_Zero_Pct"].median()
                      .sort_values(ascending=False))
     if not model_summary.empty:
         print("\nMedyan MAE iyileşmesi sıfır-getiri referansına göre:")
         print(model_summary.round(2).to_string())
     print(f"\nCSV kaydedildi: {args.output}")
+    if not predictions.empty:
+        print(f"Tarih bazlı walk-forward tahminleri kaydedildi: {args.predictions_output}")
 
 
 if __name__ == "__main__":

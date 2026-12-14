@@ -703,6 +703,8 @@ with tab_bt:
 with tab_ai:
     st.markdown("##### 🔍 Model Hangi Göstergelere Ağırlık Verdi?")
     st.caption(f"Kullanılan model: {predictor.model_type or 'Model çalıştırılmadı'}. Özellik önemleri nedensellik göstermez.")
+    if getattr(predictor, 'selection_note', None):
+        st.caption(predictor.selection_note)
     best_params = getattr(predictor, 'best_params', {})
     if predictor.model_type == 'XGBoost' and best_params:
         params = best_params
@@ -714,10 +716,14 @@ with tab_ai:
         vm = predictor.validation_metrics
         model_mae = vm['mae']
         baseline_mae = vm['zero_return_mae']
+        direction_text = (
+            f"%{vm['directional_accuracy'] * 100:.1f}"
+            if vm.get('directional_accuracy') is not None else "hesaplanmadı"
+        )
         st.caption(
             f"Zaman sıralı walk-forward doğrulama · {vm['samples']} tahmin · "
             f"Model MAE %{model_mae * 100:.3f} · RMSE %{vm['rmse'] * 100:.3f} · "
-            f"Yön doğruluğu %{vm['directional_accuracy'] * 100:.1f} · "
+            f"Yön doğruluğu {direction_text} · "
             f"Sıfır-getiri referans MAE %{baseline_mae * 100:.3f}"
         )
         if model_mae < baseline_mae:
@@ -728,7 +734,10 @@ with tab_ai:
         else:
             st.info("Model ve sıfır-getiri referansı aynı MAE değerini verdi.")
     if predictor.feature_importance:
-        importance_label = 'XGBoost Gain Önemi' if predictor.model_type == 'XGBoost' else 'Ridge Katsayısı'
+        importance_label = (
+            'XGBoost Gain Önemi' if predictor.model_type == 'XGBoost'
+            else 'Model Katsayısı'
+        )
         fdf = pd.DataFrame(list(predictor.feature_importance.items()), columns=['Öznitelik', importance_label])
         fdf = fdf.sort_values(by=importance_label, ascending=True)
 
