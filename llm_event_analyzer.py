@@ -14,6 +14,7 @@ load_dotenv(override=False)
 
 CATEGORY_VALUES = [category.value for category in EventCategory]
 DIRECTION_VALUES = ["positive", "negative", "mixed", "unclear"]
+SCOPE_VALUES = ["issuer", "sector", "country", "global", "unclear"]
 
 EVENT_ANALYSIS_SCHEMA = {
     "type": "object",
@@ -25,6 +26,11 @@ EVENT_ANALYSIS_SCHEMA = {
             "description": "A short, specific, open-vocabulary label. Do not force it into a fixed list.",
         },
         "category": {"type": "string", "enum": CATEGORY_VALUES},
+        "impact_scope": {
+            "type": "string",
+            "enum": SCOPE_VALUES,
+            "description": "The likely exposure scope described by the supplied text, not measured market impact.",
+        },
         "countries": {"type": "array", "items": {"type": "string"}},
         "named_entities": {"type": "array", "items": {"type": "string"}},
         "affected_tickers": {"type": "array", "items": {"type": "string"}},
@@ -42,6 +48,7 @@ EVENT_ANALYSIS_SCHEMA = {
         "summary",
         "event_type",
         "category",
+        "impact_scope",
         "countries",
         "named_entities",
         "affected_tickers",
@@ -85,6 +92,10 @@ Rules:
   supports a detail, leave it empty and explain the uncertainty under unknowns.
 - Direction is a cautious, potential near-term interpretation for the named
   exposed market/sector, not a price prediction. Use unclear when unsupported.
+- Select impact_scope as issuer, sector, country, global, or unclear based on
+  evidence in the text. A country's political/macroeconomic event can be
+  country scope; a named company-specific event can be issuer scope. Do not
+  mark an event global only because it is important.
 - Severity is a preliminary assessment of the event described in the text,
   not an estimate of the size of a stock move.
 - Confidence describes extraction confidence, not the probability of a return.
@@ -115,5 +126,7 @@ News text:
         analysis["category"] = EventCategory.OTHER.value
     if analysis.get("direction") not in DIRECTION_VALUES:
         analysis["direction"] = "unclear"
+    if analysis.get("impact_scope") not in SCOPE_VALUES:
+        analysis["impact_scope"] = "unclear"
     analysis["event_type"] = str(analysis.get("event_type", "other")).strip() or "other"
     return analysis

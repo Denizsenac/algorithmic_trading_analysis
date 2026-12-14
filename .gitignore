@@ -11,3 +11,5 @@ model_benchmark_5y_market_features.csv
 model_benchmark_5y_oof_predictions.csv
 model_benchmark_scaling_*.csv
 model_panel_*.csv
+model_targets_*.csv
+news_events.csv

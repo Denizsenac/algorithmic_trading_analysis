@@ -15,6 +15,8 @@ class NewsFetcher:
         self.demo = demo  # True ise gerçek haber yerine SAHTE test haberleri üretilir
         self.is_turkish = self.ticker_symbol.endswith(".IS")
         self.ticker = yf.Ticker(self.ticker_symbol)
+        self.last_fetch_status = "not_started"
+        self.last_source = "unknown"
 
     @staticmethod
     def _parse_article(article):
@@ -122,10 +124,14 @@ class NewsFetcher:
 
             if items:
                 print(f"[{self.ticker_symbol}] Google News RSS yedek kaynağından {len(items)} güncel haber çekildi.\n")
+                self.last_fetch_status = "ok"
+                self.last_source = "google_news_rss"
                 return pd.DataFrame(items, columns=NEWS_COLUMNS)
         except Exception as e:
             print(f"Uyarı: Google News RSS yedek kaynağı da yanıt vermedi ({e}).")
 
+        self.last_fetch_status = "unavailable"
+        self.last_source = "unknown"
         return pd.DataFrame(columns=NEWS_COLUMNS)
 
     def fetch_news(self):
@@ -133,6 +139,8 @@ class NewsFetcher:
 
         if self.demo:
             print("⚠️  DEMO MODU: Haberler SAHTEDİR. Sonuçlar gerçek analiz değildir!\n")
+            self.last_fetch_status = "demo"
+            self.last_source = "demo"
             return self._demo_news()
 
         # 1. Öncelikli Kaynak: Yahoo Finance
@@ -151,4 +159,6 @@ class NewsFetcher:
             print(f"[{self.ticker_symbol}] Yahoo Finance'de haber bulunamadı. Google News RSS yedek kaynağına geçiliyor...")
             return self._fetch_google_news_rss()
 
+        self.last_fetch_status = "ok"
+        self.last_source = "yahoo_finance"
         return pd.DataFrame(parsed_news, columns=NEWS_COLUMNS)

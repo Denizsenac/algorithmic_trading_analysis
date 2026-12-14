@@ -22,9 +22,19 @@ LOG_FILE = "predictions_log.json"
 class PricePredictor:
     """Next-session return model with chronological validation and safe fallback."""
 
-    def __init__(self, df, model_type="auto"):
+    def __init__(
+        self, df, model_type="auto", horizon=1, target_mode="absolute",
+        sample_mask_column=None,
+    ):
+        if horizon not in (1, 5):
+            raise ValueError("horizon şu an 1 veya 5 seans olabilir")
+        if target_mode not in {"absolute", "excess"}:
+            raise ValueError("target_mode 'absolute' veya 'excess' olmalıdır")
         self.df = df.copy()
         self.requested_model = model_type
+        self.horizon = horizon
+        self.target_mode = target_mode
+        self.sample_mask_column = sample_mask_column
         self.model_type = None
         self.model = None
         self.features = [
@@ -35,12 +45,17 @@ class PricePredictor:
             feature for feature in ("Market_Return_1d", "Market_Return_5d")
             if feature in self.df.columns
         )
+        self.features.extend(
+            feature for feature in self.df.columns
+            if feature.startswith("Event_") and feature not in self.features
+        )
         self.feature_importance = {}
         self.validation_metrics = {}
         self.validation_predictions = []
         self.best_params = {}
 
     def _prepare_features(self):
+        self.df["_Source_Position"] = np.arange(len(self.df))
         if "Return_1d" not in self.df:
             self.df["Return_1d"] = self.df["Close"].pct_change(1)
         if "Return_5d" not in self.df:
@@ -66,9 +81,20 @@ class PricePredictor:
             else:
                 self.df["Vol_Ratio"] = 1.0
 
-        # All predictors are known at t; target is the close-to-close return at t+1.
-        self.df["Target_Next_Return"] = self.df["Close"].pct_change().shift(-1)
-        self.df["Target_Next_Date"] = pd.Series(self.df.index, index=self.df.index).shift(-1)
+        # Inputs are known at t; label ends at the requested future session.
+        future_close = self.df["Close"].shift(-self.horizon)
+        stock_return = future_close / self.df["Close"] - 1.0
+        if self.target_mode == "excess":
+            if "Benchmark_Close" not in self.df.columns:
+                raise ValueError("Excess getiri hedefi için Benchmark_Close verisi gerekli")
+            future_benchmark = self.df["Benchmark_Close"].shift(-self.horizon)
+            benchmark_return = future_benchmark / self.df["Benchmark_Close"] - 1.0
+            self.df["Target_Next_Return"] = stock_return - benchmark_return
+        else:
+            self.df["Target_Next_Return"] = stock_return
+        self.df["Target_Next_Date"] = pd.Series(self.df.index, index=self.df.index).shift(
+            -self.horizon
+        )
 
     @staticmethod
     def _make_xgb(params=None):
@@ -115,8 +141,11 @@ class PricePredictor:
             {"max_depth": 2, "learning_rate": 0.05, "n_estimators": 150},
             {"max_depth": 3, "learning_rate": 0.025, "n_estimators": 150},
         ]
-        train_x = data.iloc[:split][self.features]
-        train_y = data.iloc[:split]["Target_Next_Return"]
+        split_date = data.index[split]
+        train = data.iloc[:split]
+        train = train[train["Target_Next_Date"] <= split_date]
+        train_x = train[self.features]
+        train_y = train["Target_Next_Return"]
         valid_x = data.iloc[split:][self.features]
         valid_y = data.iloc[split:]["Target_Next_Return"]
         scores = []
@@ -143,8 +172,11 @@ class PricePredictor:
             {"alpha": 0.01, "l1_ratio": 0.75},
             {"alpha": 0.05, "l1_ratio": 0.75},
         ]
-        train_x = data.iloc[:split][self.features]
-        train_y = data.iloc[:split]["Target_Next_Return"]
+        split_date = data.index[split]
+        train = data.iloc[:split]
+        train = train[train["Target_Next_Date"] <= split_date]
+        train_x = train[self.features]
+        train_y = train["Target_Next_Return"]
         valid_x = data.iloc[split:][self.features]
         valid_y = data.iloc[split:]["Target_Next_Return"]
         scores = []
@@ -163,32 +195,49 @@ class PricePredictor:
         if n < 50:
             return
         first_test = max(40, int(n * 0.65))
-        test_size = max(1, (n - first_test) // 5)
+        average_fold = int(np.ceil((n - first_test) / 5))
+        test_size = max(self.horizon, int(np.ceil(average_fold / self.horizon) * self.horizon))
         predictions, actuals = [], []
         prediction_rows = []
         fold = 0
+        last_test_source_position = None
         for start in range(first_test, n, test_size):
             end = min(start + test_size, n)
             if start < 30 or end <= start:
                 continue
             fold += 1
+            validation_start = data.index[start]
+            train_data = data.iloc[:start]
+            train_data = train_data[train_data["Target_Next_Date"] <= validation_start]
             if use_xgb:
-                params = self._tune_xgb(data.iloc[:start])
+                params = self._tune_xgb(train_data)
             elif use_elasticnet:
-                params = self._tune_elasticnet(data.iloc[:start])
+                params = self._tune_elasticnet(train_data)
             else:
                 params = None
             model = self._new_model(
                 use_xgb, params, scaled_ridge=scaled_ridge,
                 use_elasticnet=use_elasticnet,
             )
-            model.fit(data.iloc[:start][self.features], data.iloc[:start]["Target_Next_Return"])
-            fold_predictions = model.predict(data.iloc[start:end][self.features]).tolist()
-            fold_actuals = data.iloc[start:end]["Target_Next_Return"].tolist()
+            model.fit(train_data[self.features], train_data["Target_Next_Return"])
+            test_positions = []
+            for position in range(start, end):
+                source_position = int(data.iloc[position]["_Source_Position"])
+                if (
+                    last_test_source_position is None
+                    or source_position - last_test_source_position >= self.horizon
+                ):
+                    test_positions.append(position)
+                    last_test_source_position = source_position
+            if not test_positions:
+                continue
+            test_data = data.iloc[list(test_positions)]
+            fold_predictions = model.predict(test_data[self.features]).tolist()
+            fold_actuals = test_data["Target_Next_Return"].tolist()
             predictions.extend(fold_predictions)
             actuals.extend(fold_actuals)
             for position, actual, prediction in zip(
-                range(start, end), fold_actuals, fold_predictions
+                test_positions, fold_actuals, fold_predictions
             ):
                 row = data.iloc[position]
                 prediction_rows.append({
@@ -222,7 +271,11 @@ class PricePredictor:
 
         evaluated = []
         for name in candidates:
-            candidate = PricePredictor(self.df, model_type=name)
+            candidate = PricePredictor(
+                self.df, model_type=name, horizon=self.horizon,
+                target_mode=self.target_mode,
+                sample_mask_column=self.sample_mask_column,
+            )
             forecast, _ = candidate.train_and_predict()
             if candidate.validation_metrics and candidate.validation_predictions:
                 evaluated.append((name, candidate, forecast))
@@ -302,8 +355,19 @@ class PricePredictor:
         """Return (predicted next-session close, target date)."""
         self._prepare_features()
         training_data = self.df.dropna(subset=["Target_Next_Return"] + self.features).copy()
+        if self.sample_mask_column:
+            if self.sample_mask_column not in self.df.columns:
+                raise ValueError(
+                    f"Örnek kapsam sütunu bulunamadı: {self.sample_mask_column}"
+                )
+            training_data = training_data.loc[
+                pd.to_numeric(
+                    self.df.loc[training_data.index, self.sample_mask_column],
+                    errors="coerce",
+                ).fillna(0) > 0
+            ]
         last_price = float(self.df.iloc[-1]["Close"])
-        target_date = (self.df.index[-1] + BDay(1)).normalize()
+        target_date = (self.df.index[-1] + BDay(self.horizon)).normalize()
         if len(training_data) < 15:
             self.model_type = "insufficient_data"
             return last_price, target_date
@@ -368,9 +432,14 @@ class PricePredictor:
 
         latest = self.df.iloc[[-1]][self.features].replace([np.inf, -np.inf], np.nan).fillna(0.0)
         predicted_return = float(self.model.predict(latest)[0])
+        self.predicted_target_return = predicted_return
         # Avoid extreme one-day forecasts from small or noisy historical samples.
         predicted_return = float(np.clip(predicted_return, -0.15, 0.15))
-        return last_price * (1.0 + predicted_return), target_date
+        predicted_price = (
+            last_price * (1.0 + predicted_return)
+            if self.target_mode == "absolute" else last_price
+        )
+        return predicted_price, target_date
 
     @staticmethod
     def _load_log():

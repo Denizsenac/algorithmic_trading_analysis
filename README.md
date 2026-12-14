@@ -86,8 +86,10 @@ algorithmic_trading_analysis/
 ├── Backtester.py          # Trade simulator with ATR Trailing Stop, Win Rate, and Max Drawdown
 ├── strategy_engine.py     # Hybrid signal generator (Dual-EMA, SMA20, RSI, Sentiment)
 ├── predictor.py           # XGBoost/Ridge return prediction and walk-forward validation
-├── benchmark_models.py    # Five-year Ridge/scaled-Ridge/ElasticNet/XGBoost benchmark (no news)
+├── benchmark_models.py    # Five-year return-target benchmark (price-only)
 ├── benchmark_panel.py    # Pooled vs per-ticker ElasticNet experiment (no news)
+├── capture_news_events.py # Classify and archive new public headlines
+├── news_event_features.py # Map timestamped events to leakage-aware model features
 ├── event_intelligence.py # Source-backed political, macro, and market event records
 ├── llm_event_analyzer.py # Gemini open-vocabulary news event extraction
 ├── data_processor.py      # Technical indicator calculation, feature engineering & data alignment
@@ -178,6 +180,37 @@ This keeps the target and features fixed and compares pooled ElasticNet, a separ
 
 In the current exploratory run, pooled ElasticNet beat zero-return MAE on 2/29 eligible BIST tickers (median paired difference: +0.0168 percentage points, where positive is worse) and 16/28 eligible US tickers (−0.0013 percentage points, where negative is better). The US advantage is tiny and reversed in the last validation block; it is not evidence of a reliable trading edge. In the separate per-ticker comparison, zero-return remained best on 37/57 tickers, while ElasticNet was the strongest tested ML candidate but beat zero-return on only 15/57. These results support a cautious baseline fallback, not an unconditional model switch.
 
+### Return target experiments
+
+`Return_5d` is an input feature; it does not define a five-session forecast. Run each target explicitly:
+
+```bash
+python benchmark_models.py --horizon 1 --target-mode absolute --output model_targets_1d_absolute.csv --predictions-output model_targets_1d_absolute_oof.csv
+python benchmark_models.py --horizon 5 --target-mode absolute --output model_targets_5d_absolute.csv --predictions-output model_targets_5d_absolute_oof.csv
+python benchmark_models.py --horizon 1 --target-mode excess --output model_targets_1d_excess.csv --predictions-output model_targets_1d_excess_oof.csv
+python benchmark_models.py --horizon 5 --target-mode excess --output model_targets_5d_excess.csv --predictions-output model_targets_5d_excess_oof.csv
+```
+
+`absolute` predicts the stock return. `excess` predicts stock return minus the same-period benchmark return (XU100 for BIST, SPY for US); a zero excess-return forecast means matching the benchmark, not a zero stock return. Five-session predictions are spaced five sessions apart and training rows are purged until their label end date is known at the forecast cutoff. Overlapping five-session outcome windows are therefore not counted as independent daily observations.
+
+The latest 57-ticker run still did not find a broad ML win. Median MAE improvement over the horizon-matched zero baseline was ElasticNet −0.30% (1-session absolute), −1.27% (5-session absolute), −0.10% (1-session excess), and −0.56% (5-session excess). The zero baseline had the lowest per-ticker MAE on 37/57, 40/57, 29/57, and 35/57 names respectively. Negative improvement means the model had higher MAE. Interpret BIST and US separately; no result here establishes a trading edge.
+
+### News event capture
+
+The app's current Yahoo/RSS sources return recent headlines, not a five-year article archive. A one-time LLM classification cannot recreate historical headlines. To begin building a timestamped, source-backed forward archive, run:
+
+```bash
+python capture_news_events.py --tickers THYAO.IS ASELS.IS GARAN.IS AAPL NVDA TSLA --max-new 10
+```
+
+The existing Gemini API classifies each new headline into open-vocabulary `event_type`, broad category, exposure scope (issuer/sector/country/global), direction, severity, and confidence. The collector stores publication time separately from first-seen/usable time, deduplicates articles, records which ticker feeds were checked, and caps each run to control free-tier use. `news_event_features.py` assigns news conservatively to the next trading session and builds scope, severity, direction, and hashed open-vocabulary event-type features. The benchmark can compare `price_only` with `price_plus_events` on the same feed-covered dates:
+
+```bash
+python benchmark_models.py --horizon 1 --target-mode absolute --news-events-csv news_events.csv --output model_targets_news_1d.csv --predictions-output model_targets_news_1d_oof.csv
+```
+
+A fresh or sparse archive is expected to produce too few validation rows; do not interpret it as a five-year news backtest. A verified historical archive is still needed for that.
+
 ## 🗞️ Event Intelligence: First Increment
 
 `event_intelligence.py` establishes the event data contract. `category` is a broad grouping, while `event_type` is open text so new events are not restricted to a hard-coded list. Each record keeps event time separate from public time, and stores source, country, named entities, affected tickers/sectors, direction, severity, novelty, relevance, and classification confidence. Politician transaction records can additionally retain the reported asset, buy/sell/exchange side, transaction date, and public disclosure date.
@@ -203,7 +236,7 @@ It is not a probability, expected return, or buy/sell signal. The system must me
 
 The public timestamp is the usable timestamp for backtests. Public politician disclosures are delayed records, not a complete real-time portfolio feed. The U.S. Senate's disclosure rules allow a Periodic Transaction Report (PTR) to be filed up to 45 days after a transaction, and the report may become publicly available later; a politician's reported transaction therefore cannot be treated as information investors knew on the trade date. [Senate financial-disclosure rules](https://www.ethics.senate.gov/ethicsrules/financialdisclosure/). For Turkish listed-company disclosures, KAP states that material/special circumstances are disclosed when they arise or become known. [KAP general information](https://www.kap.org.tr/tr/about/genel-bilgi).
 
-Historical event/NLP features are not yet connected to the five-year benchmark. The next measured increment is to save timestamped, source-backed events, assemble a small BIST event sample, calculate benchmark-adjusted responses around selected events, then compare price-only versus event-augmented models on identical chronological folds. This will show whether event data adds out-of-sample value before it is used in the terminal.
+The 1-session/5-session and absolute/excess target matrix has been run on 57 eligible tickers; it did not show a broad ML improvement over the matching zero baseline. The next experiment is the same-date price-only versus event-feature ablation using a verified historical archive or sufficient daily forward collection, followed by an untouched paper-prediction period. Current project code calls Gemini's API directly for event extraction; it does not yet call a separate MCP news server. Event occurrence, public availability, and measured benchmark-adjusted response remain separate fields; LLM severity/direction are candidate inputs, never ground-truth market impact.
 
 ---
 

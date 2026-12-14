@@ -5,6 +5,7 @@ from data_processor import DataProcessor
 from strategy_engine import StrategyEngine
 from Backtester import Backtester
 from predictor import PricePredictor
+from news_event_features import attach_event_features
 
 class TestTradingProject(unittest.TestCase):
     def setUp(self):
@@ -71,6 +72,48 @@ class TestTradingProject(unittest.TestCase):
         pred_price, target_date = predictor.train_and_predict()
         self.assertGreater(pred_price, 0)
         self.assertIsNotNone(target_date)
+
+    def test_five_session_excess_return_target(self):
+        data = self.mock_df.copy()
+        data['Benchmark_Close'] = 200 * np.cumprod(
+            1 + np.random.default_rng(9).normal(0.0002, 0.008, len(data))
+        )
+        predictor = PricePredictor(data, model_type='ridge', horizon=5, target_mode='excess')
+        predictor._prepare_features()
+        expected = (
+            data['Close'].shift(-5) / data['Close'] - 1
+            - (data['Benchmark_Close'].shift(-5) / data['Benchmark_Close'] - 1)
+        )
+        np.testing.assert_allclose(
+            predictor.df['Target_Next_Return'].iloc[:-5], expected.iloc[:-5]
+        )
+        self.assertEqual(
+            predictor.df['Target_Next_Date'].iloc[0], self.mock_df.index[5]
+        )
+
+    def test_event_features_are_lagged_and_scoped(self):
+        events = pd.DataFrame([
+            {
+                'row_type': 'event',
+                'available_at': '2026-01-05T15:00:00Z',
+                'impact_scope': 'global',
+                'event_type': 'central bank surprise',
+                'direction': 'negative',
+                'severity': 5,
+                'classification_confidence': 0.9,
+            },
+            {
+                'row_type': 'coverage',
+                'coverage_complete': True,
+                'available_at': '2026-01-05T15:00:00Z',
+                'query_ticker': 'AAPL',
+            },
+        ])
+        featured = attach_event_features(self.mock_df, events, 'AAPL', 'us')
+        self.assertEqual(featured['Event_Global_Count'].iloc[0], 0)
+        self.assertEqual(featured['Event_Global_Count'].iloc[3], 1)
+        self.assertLess(featured['Event_Global_Signed'].iloc[3], 0)
+        self.assertEqual(featured['News_Feed_Available'].iloc[3], 1)
 
 if __name__ == '__main__':
     unittest.main()
