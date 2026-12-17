@@ -14,3 +14,8 @@ model_panel_*.csv
 model_targets_*.csv
 news_events.csv
 direction_benchmark_5y_*.csv
+direction_benchmark_*.csv
+direction_panel_*.csv
+direction_*_h*_*.csv
+direction_*_*.log
+price_cache/

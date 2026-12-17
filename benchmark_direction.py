@@ -6,6 +6,7 @@ learned classifiers with both always-up and training-fold majority baselines.
 
 import argparse
 import asyncio
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -37,6 +38,11 @@ def parse_args():
     )
     parser.add_argument("--summary-output", default="direction_benchmark_5y_summary.csv")
     parser.add_argument("--predictions-output", default="direction_benchmark_5y_oof.csv")
+    parser.add_argument("--price-cache-dir", default="price_cache")
+    parser.add_argument(
+        "--refresh-prices", action="store_true",
+        help="Fiyat önbelleğini atla ve Yahoo Finance'ten verileri yenile",
+    )
     return parser.parse_args()
 
 
@@ -65,6 +71,33 @@ def build_classifiers(y_train):
             random_state=42, n_jobs=1, verbosity=0,
         )
     return models
+
+
+async def fetch_prices_cached(ticker, cache_dir="price_cache", refresh=False):
+    """Use a local OHLCV cache so model iterations share the same price history."""
+    cache_path = Path(cache_dir) / f"{ticker.upper()}.csv"
+    if not refresh and cache_path.is_file():
+        try:
+            cached = pd.read_csv(cache_path, index_col=0, parse_dates=True)
+            if not cached.empty and "Close" in cached.columns:
+                exchange_tz = (
+                    "Europe/Istanbul" if ticker.upper().endswith(".IS")
+                    else "America/New_York"
+                )
+                cached.index = pd.to_datetime(cached.index, utc=True).tz_convert(
+                    exchange_tz
+                )
+                cached.index.name = "Date"
+                print(f"[{ticker}] Yerel fiyat önbelleği kullanılıyor.")
+                return ticker, cached
+        except (OSError, ValueError, pd.errors.ParserError) as exc:
+            print(f"[{ticker}] Önbellek okunamadı, yeniden indirilecek: {exc}")
+
+    _, prices = await fetch_prices(ticker)
+    if prices is not None and not prices.empty:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        prices.to_csv(cache_path, index_label="Date")
+    return ticker, prices
 
 
 def select_past_probability_threshold(history, window=252, min_samples=120):
@@ -242,15 +275,21 @@ def summarize_direction_predictions(predictions):
     )
 
 
-async def run_benchmark(tickers, horizons, initial_train_sessions=252):
-    _, bist_index = await fetch_prices("XU100.IS")
-    _, us_market = await fetch_prices("SPY")
+async def run_benchmark(
+    tickers, horizons, initial_train_sessions=252,
+    price_cache_dir="price_cache", refresh_prices=False,
+):
+    get_prices = lambda ticker: fetch_prices_cached(
+        ticker, cache_dir=price_cache_dir, refresh=refresh_prices
+    )
+    _, bist_index = await get_prices("XU100.IS")
+    _, us_market = await get_prices("SPY")
     if bist_index.empty or us_market.empty:
         raise RuntimeError("XU100.IS veya SPY verisi alınamadı; yön testi durduruldu.")
 
     rows = []
     for ticker in tickers:
-        _, prices = await fetch_prices(ticker)
+        _, prices = await get_prices(ticker)
         if prices is None or prices.empty:
             continue
         first_date = pd.Timestamp(prices.index.min())
@@ -279,7 +318,7 @@ def main():
     args = parse_args()
     predictions = asyncio.run(run_benchmark(
         [ticker.upper() for ticker in args.tickers], args.horizons,
-        args.initial_train_sessions,
+        args.initial_train_sessions, args.price_cache_dir, args.refresh_prices,
     ))
     if predictions.empty:
         raise SystemExit(

@@ -237,9 +237,21 @@ Set-Location "C:\Users\Deniz Sena\algorithmic_trading_analysis"
 python .\benchmark_direction.py --horizons 1 5
 ```
 
+The first run downloads five years of OHLCV data into the ignored `price_cache/` folder; later runs reuse those same files for a fair model-to-model comparison. Pass `--refresh-prices` to download updated histories. The cache is local and is not committed to GitHub.
+
 The first 252 sessions are the initial training window by default. After that, the model is refit at each forecast origin with all labels available up to that date and predicts only the next direction. For five-session forecasts, origins are spaced five trading sessions apart to avoid overlapping outcomes. The summary reports accuracy, balanced accuracy, up/down recall, and the share of up predictions. Balanced accuracy is the key direction metric when a model overpredicts one class.
 
 The benchmark also reports `xgboost_adaptive_threshold` next to `xgboost_classifier`. The standard classifier uses a fixed 0.50 probability threshold. The adaptive version chooses among thresholds from 0.35 to 0.65 using up to the last 252 **earlier out-of-fold XGBoost predictions**, optimizing balanced accuracy; it waits for at least 120 prior predictions and otherwise uses 0.50. Because it only learns its threshold from forecasts whose outcomes were already observed, it does not tune on the current or future test outcome. This is a threshold experiment, not proof the underlying model is more predictive: compare balanced accuracy and both class recalls against the fixed-threshold model and baselines. The prediction CSV includes `Probability_Up` and `Decision_Threshold` so the decision can be inspected. This experiment needs live 5-year price data and does not include historical news, which is not currently archived.
+
+For a stricter test of transfer to new stocks, run the pooled unseen-ticker benchmark:
+
+```powershell
+python .\benchmark_direction_panel.py --market all --horizons 1 5
+```
+
+This divides eligible tickers into five groups and tests each group only in later chronological blocks; all labels that would not yet be known at the forecast date are purged. Related share classes such as GOOG/GOOGL are kept in the same held-out group. The `--market bist` and `--market us` options run the same experiment separately by market. It compares a compact price/market feature set with longer trend, volatility-regime, and market-relative features. For each extended model, selective variants target 10%, 20%, 30%, and 50% coverage by default; their confidence thresholds are set on an earlier validation segment of the training tickers. The held-out tickers and future test outcomes do not choose those thresholds. `*_selective_summary.csv` reports accuracy alongside actual coverage; low coverage means most dates receive no signal. Change the target coverage levels with `--target-coverages 0.1 0.2 0.3 0.5`. Treat 60–70% selective accuracy as useful only if it repeats across ticker groups and time blocks at acceptable coverage. The ordinary summary and the always-up/training-majority baselines remain the reference for all-date performance. Results are descriptive historical tests, not a guarantee of future accuracy.
+
+On the December 2026 five-session run (29 eligible BIST tickers, 28 eligible US tickers), the best fixed-threshold XGBoost result was BIST at 53.59% accuracy / 53.58% balanced accuracy, versus the always-up baseline's 51.48% accuracy / 50.00% balanced accuracy. The US fixed-threshold XGBoost reached only 50.07% / 50.81%, below the 54.70% always-up accuracy. The selective US XGBoost reached 60.39% accuracy at 15.30% actual coverage for the 20% training target, but its accuracy varied from 43.3% to 81.8% across the five later time blocks. In BIST, the 10% target produced 73.68% accuracy on only 38 of 4,495 predictions (0.85% coverage), with 51.25% balanced accuracy; this is too sparse to claim a useful general model. Current evidence does not support a stable 60–70% forecast across dates and stocks.
 
 The code-only regression suite (no market download/API quota) can be run with:
 
