@@ -209,6 +209,33 @@ class TestUnseenTickerSplits(unittest.TestCase):
         self.assertTrue(np.isnan(one_class_summary.Balanced_Accuracy_Pct))
         self.assertEqual(one_class_summary.Median_Ticker_Coverage_Pct, 25.0)
 
+    def test_decision_threshold_optimizes_balanced_accuracy_when_classes_are_skewed(self):
+        dates = pd.bdate_range("2020-01-01", periods=1000)
+        train = pd.DataFrame({
+            "Prediction_Date": dates[:-1],
+            "Target_Next_Date": dates[1:],
+            "_Source_Position": np.arange(len(dates) - 1),
+            "Target_Up": (np.arange(len(dates) - 1) % 10 != 0).astype(int),
+            "Feature": np.arange(len(dates) - 1, dtype=float),
+        })
+
+        class LowConfidenceModel:
+            def fit(self, x, y):
+                return self
+
+            def predict_proba(self, x):
+                return np.tile([0.55, 0.45], (len(x), 1))
+
+        with patch(
+            "benchmark_direction_panel.build_classifiers",
+            return_value={"fake": LowConfidenceModel()},
+        ):
+            decision_threshold, _ = select_training_thresholds(
+                train, ["Feature"], "fake", dates[-1], horizon=1,
+                target_coverages=(0.1,),
+            )
+        self.assertEqual(decision_threshold, 0.5)
+
     def test_market_filter_keeps_tickers_in_the_requested_universe(self):
         panel = pd.DataFrame({"Ticker": ["THYAO.IS", "AAPL", "NVDA"]})
         self.assertEqual(

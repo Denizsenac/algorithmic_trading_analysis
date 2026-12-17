@@ -178,6 +178,7 @@ def select_training_thresholds(
         len(calibration_train) < 100
         or len(calibration_valid) < 120
         or calibration_train["Target_Up"].nunique() < 2
+        or calibration_valid["Target_Up"].nunique() < 2
     ):
         return 0.5, no_signal_thresholds
 
@@ -188,7 +189,10 @@ def select_training_thresholds(
     probabilities = model.predict_proba(calibration_valid[features])[:, 1]
     actual = calibration_valid["Target_Up"].to_numpy()
     candidates = np.round(np.linspace(0.25, 0.75, 21), 3)
-    scores = [((probabilities >= threshold) == actual).mean() for threshold in candidates]
+    scores = [
+        balanced_accuracy_score(actual, probabilities >= threshold)
+        for threshold in candidates
+    ]
     best_score = max(scores)
     tied = [
         threshold for threshold, score in zip(candidates, scores)
