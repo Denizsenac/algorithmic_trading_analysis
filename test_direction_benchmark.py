@@ -6,7 +6,11 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from benchmark_direction import summarize_direction_predictions, walk_forward_direction
+from benchmark_direction import (
+    select_past_probability_threshold,
+    summarize_direction_predictions,
+    walk_forward_direction,
+)
 from predictor import PricePredictor
 
 
@@ -75,6 +79,11 @@ class TestDirectionBenchmark(unittest.TestCase):
         self.assertEqual(summary.Balanced_Accuracy_Pct, 50.0)
         self.assertEqual(summary.Up_Recall_Pct, 100.0)
         self.assertEqual(summary.Down_Recall_Pct, 0.0)
+
+    def test_adaptive_threshold_uses_only_sufficient_past_predictions(self):
+        history = [(0.55, 1)] * 70 + [(0.50, 0)] * 50
+        self.assertEqual(select_past_probability_threshold(history[:119]), 0.5)
+        self.assertAlmostEqual(select_past_probability_threshold(history), 0.525)
 
 
 if __name__ == "__main__":

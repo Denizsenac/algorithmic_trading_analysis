@@ -78,7 +78,7 @@ def select_past_probability_threshold(history, window=252, min_samples=120):
         return 0.5
 
     probabilities = np.asarray([item[0] for item in recent], dtype=float)
-    candidates = np.arange(0.35, 0.651, 0.025)
+    candidates = np.round(np.linspace(0.35, 0.65, 13), 3)
     scores = [
         balanced_accuracy_score(actual, probabilities >= threshold)
         for threshold in candidates
