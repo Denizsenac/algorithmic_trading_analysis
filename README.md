@@ -253,6 +253,8 @@ This divides eligible tickers into five groups and tests each group only in late
 
 On the December 2026 five-session run (29 eligible BIST tickers, 28 eligible US tickers), the best fixed-threshold XGBoost result was BIST at 53.59% accuracy / 53.58% balanced accuracy, versus the always-up baseline's 51.48% accuracy / 50.00% balanced accuracy. The US fixed-threshold XGBoost reached only 50.07% / 50.81%, below the 54.70% always-up accuracy. The selective US XGBoost reached 60.39% accuracy at 15.30% actual coverage for the 20% training target, but its accuracy varied from 43.3% to 81.8% across the five later time blocks. In BIST, the 10% target produced 73.68% accuracy on only 38 of 4,495 predictions (0.85% coverage), with 51.25% balanced accuracy; this is too sparse to claim a useful general model. Current evidence does not support a stable 60–70% forecast across dates and stocks.
 
+Pooling BIST and US also did not solve the transfer problem: across 57 tickers and 8,978 held-out predictions, the XGBoost extended-feature model scored 50.86% accuracy / 52.46% balanced accuracy, while the always-up baseline scored 53.12% / 50.00%. The selective XGBoost at its 10% training coverage target scored 51.24% / 46.92% at 9.46% actual coverage. The generated summaries and time-block files are local benchmark outputs and are ignored by Git.
+
 The code-only regression suite (no market download/API quota) can be run with:
 
 ```powershell
