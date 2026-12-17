@@ -67,6 +67,31 @@ def build_classifiers(y_train):
     return models
 
 
+def select_past_probability_threshold(history, window=252, min_samples=120):
+    """Choose an XGBoost direction threshold using only prior OOF forecasts."""
+    if len(history) < min_samples:
+        return 0.5
+
+    recent = history[-window:]
+    actual = np.asarray([item[1] for item in recent], dtype=int)
+    if np.unique(actual).size < 2:
+        return 0.5
+
+    probabilities = np.asarray([item[0] for item in recent], dtype=float)
+    candidates = np.arange(0.35, 0.651, 0.025)
+    scores = [
+        balanced_accuracy_score(actual, probabilities >= threshold)
+        for threshold in candidates
+    ]
+    best_score = max(scores)
+    # Prefer the standard threshold when past validation scores tie.
+    best = [
+        threshold for threshold, score in zip(candidates, scores)
+        if np.isclose(score, best_score)
+    ]
+    return float(min(best, key=lambda threshold: abs(threshold - 0.5)))
+
+
 def walk_forward_direction(data, ticker, horizon, initial_train_sessions=252):
     """Refit at each forecast origin and predict only the next direction.
 
@@ -92,6 +117,7 @@ def walk_forward_direction(data, ticker, horizon, initial_train_sessions=252):
     if n <= first_test:
         return []
     records = []
+    xgb_probability_history = []
     last_test_source_position = None
     fold = 0
     for position in range(first_test, n):
@@ -113,15 +139,29 @@ def walk_forward_direction(data, ticker, horizon, initial_train_sessions=252):
         x_test, y_test = test[features], test["Target_Up"].to_numpy()
         train_majority = int(y_train.mean() >= 0.5)
         prediction_sets = {
-            "baseline_always_up": np.ones(len(test), dtype=int),
-            "baseline_train_majority": np.full(len(test), train_majority, dtype=int),
+            "baseline_always_up": (np.ones(len(test), dtype=int), None, None),
+            "baseline_train_majority": (
+                np.full(len(test), train_majority, dtype=int), None, None
+            ),
         }
         for name, model in build_classifiers(y_train).items():
             model.fit(x_train, y_train)
             probabilities = model.predict_proba(x_test)[:, 1]
-            prediction_sets[name] = (probabilities >= 0.5).astype(int)
+            prediction_sets[name] = (
+                (probabilities >= 0.5).astype(int), probabilities, 0.5
+            )
+            if name == "xgboost_classifier":
+                threshold = select_past_probability_threshold(
+                    xgb_probability_history
+                )
+                prediction_sets["xgboost_adaptive_threshold"] = (
+                    (probabilities >= threshold).astype(int), probabilities,
+                    threshold,
+                )
 
-        for model_name, predicted_up in prediction_sets.items():
+        for model_name, (predicted_up, probabilities, threshold) in (
+            prediction_sets.items()
+        ):
             for row_index, (_, row) in enumerate(test.iterrows()):
                 records.append({
                     "Ticker": ticker,
@@ -134,7 +174,17 @@ def walk_forward_direction(data, ticker, horizon, initial_train_sessions=252):
                     "Training_Label_Cutoff_Date": train["Target_Next_Date"].max(),
                     "Actual_Up": int(y_test[row_index]),
                     "Predicted_Up": int(predicted_up[row_index]),
+                    "Probability_Up": (
+                        float(probabilities[row_index])
+                        if probabilities is not None else np.nan
+                    ),
+                    "Decision_Threshold": threshold,
                 })
+        if "xgboost_classifier" in prediction_sets:
+            xgb_probability_history.append((
+                float(prediction_sets["xgboost_classifier"][1][0]),
+                int(y_test[0]),
+            ))
         if fold % 100 == 0:
             print(
                 f"[{ticker}] {horizon} seans: {fold} ardışık tahmin tamamlandı "
