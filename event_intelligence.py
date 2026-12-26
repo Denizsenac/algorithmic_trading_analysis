@@ -8,11 +8,11 @@ market reactions without look-ahead leakage.
 
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from enum import StrEnum
+from enum import Enum
 from typing import Optional
 
 
-class EventCategory(StrEnum):
+class EventCategory(str, Enum):
     POLITICAL_LEGAL = "political_legal"
     ELECTION = "election"
     REGULATION = "regulation"
@@ -24,7 +24,7 @@ class EventCategory(StrEnum):
     OTHER = "other"
 
 
-class TransactionSide(StrEnum):
+class TransactionSide(str, Enum):
     BUY = "buy"
     SELL = "sell"
     EXCHANGE = "exchange"

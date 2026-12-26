@@ -16,6 +16,11 @@ from benchmark_models import DEFAULT_TICKERS, add_market_returns
 from data_processor import DataProcessor
 from predictor import PricePredictor
 
+try:
+    from xgboost import XGBRegressor
+except ImportError:
+    XGBRegressor = None
+
 
 BASE_FEATURES = (
     "Return_1d", "Return_5d", "SMA_20_Dist", "RSI_14", "Vol_20d",
@@ -28,6 +33,18 @@ EXTENDED_FEATURES = (
     "Relative_Return_20d",
 )
 RELATED_TICKER_FAMILIES = (frozenset(("GOOG", "GOOGL")),)
+BIST_BANK_TICKERS = frozenset({
+    "AKBNK.IS", "GARAN.IS", "ISCTR.IS", "VAKBN.IS", "YKBNK.IS",
+})
+BIST_BANK_PEER_FEATURES = tuple(
+    name
+    for window in (1, 5, 20)
+    for name in (
+        f"BIST_Bank_Peer_Return_{window}d",
+        f"BIST_Bank_Relative_Return_{window}d",
+    )
+)
+TRAILING_TRAINING_WINDOWS = (252, 504)
 
 
 def add_extended_direction_features(frame):
@@ -53,6 +70,54 @@ def add_extended_direction_features(frame):
     result["Relative_Return_20d"] = (
         result["Return_20d"] - result["Market_Return_20d"]
     )
+    return result
+
+
+def add_bist_bank_peer_features(panel, bank_tickers=BIST_BANK_TICKERS, minimum_peers=2):
+    """Add same-date bank peer returns, excluding a bank's own return.
+
+    A peer mean is used only when at least ``minimum_peers`` other bank
+    returns are available on that date. Otherwise the peer return falls back
+    to zero (neutral market move), keeping the experimental feature columns
+    finite for narrow ``--tickers`` selections and uneven listing histories.
+    """
+    result = panel.copy()
+    bank_tickers = set(bank_tickers)
+    bank_rows = result[result["Ticker"].isin(bank_tickers)]
+    if bank_rows.empty:
+        raise ValueError("BIST banka sepeti için bankaların fiyat getirileri gerekli")
+    if minimum_peers < 1:
+        raise ValueError("minimum_peers en az 1 olmalıdır")
+
+    for window in (1, 5, 20):
+        return_column = f"Return_{window}d"
+        bank_returns = bank_rows.pivot(
+            index="Prediction_Date", columns="Ticker", values=return_column
+        ).sort_index()
+        for ticker, row_indexes in result.groupby("Ticker").groups.items():
+            peer_columns = [
+                member for member in bank_returns.columns
+                if member != ticker
+            ] if ticker in bank_tickers else list(bank_returns.columns)
+            if peer_columns:
+                available_peers = bank_returns[peer_columns].count(axis=1)
+                peer_returns = bank_returns[peer_columns].mean(axis=1).where(
+                    available_peers >= minimum_peers, 0.0
+                )
+            else:
+                peer_returns = pd.Series(0.0, index=bank_returns.index)
+
+            ticker_dates = result.loc[row_indexes, "Prediction_Date"]
+            peer_values = ticker_dates.map(peer_returns).fillna(0.0).to_numpy()
+            peer_column = f"BIST_Bank_Peer_Return_{window}d"
+            relative_column = f"BIST_Bank_Relative_Return_{window}d"
+            result.loc[row_indexes, peer_column] = peer_values
+            own_returns = pd.to_numeric(
+                result.loc[row_indexes, return_column], errors="coerce"
+            ).to_numpy()
+            result.loc[row_indexes, relative_column] = np.nan_to_num(
+                own_returns - peer_values, nan=0.0, posinf=0.0, neginf=0.0
+            )
     return result
 
 
@@ -115,6 +180,20 @@ def filter_market_panel(panel, market):
     return panel[is_bist if market == "bist" else ~is_bist].copy()
 
 
+def regression_return_to_direction(predicted_returns):
+    """Convert continuous return estimates to up/down labels; zero is down."""
+    return (np.asarray(predicted_returns, dtype=float) > 0.0).astype(int)
+
+
+def decision_threshold_type(model_name, threshold):
+    """Label the unit used by a model's decision cutoff for OOF reporting."""
+    if model_name == "xgboost_regressor_sign_pooled_unseen_ticker":
+        return "return_fraction"
+    if threshold is None:
+        return "none"
+    return "probability"
+
+
 def split_panel_fold(frame, heldout_tickers, start_date, end_date, horizon):
     """Return a purged past-only training set and a held-out-ticker test block."""
     heldout = set(heldout_tickers)
@@ -133,6 +212,129 @@ def split_panel_fold(frame, heldout_tickers, start_date, end_date, horizon):
     if horizon > 1:
         testing = testing[testing["_Source_Position"] % horizon == 0]
     return training, testing
+
+
+def per_ticker_history_training(frame, ticker, outer_test_start):
+    """Return one ticker's resolved history before the outer test begins."""
+    outer_test_start = pd.Timestamp(outer_test_start)
+    return frame[
+        (frame["Ticker"] == ticker)
+        & (frame["Prediction_Date"] < outer_test_start)
+        & (frame["Target_Next_Date"] <= outer_test_start)
+    ].copy()
+
+
+def restrict_training_window(train, outer_test_start, window_sessions=None):
+    """Keep only resolved rows before the outer test, optionally trailing N dates.
+
+    Session counts are based on distinct prediction dates for each ticker, not
+    the union of dates across a pooled panel. This keeps the requested window
+    meaningful when tickers follow different trading calendars or have gaps.
+    When a ticker has shorter history, all its available resolved past rows are
+    returned.
+    """
+    outer_test_start = pd.Timestamp(outer_test_start)
+    eligible = train[
+        (train["Prediction_Date"] < outer_test_start)
+        & (train["Target_Next_Date"] <= outer_test_start)
+    ]
+    if window_sessions is None:
+        return eligible.copy()
+    if window_sessions < 1:
+        raise ValueError("window_sessions en az 1 olmalıdır")
+    cutoffs = {}
+    for ticker, ticker_rows in eligible.groupby("Ticker", sort=False):
+        dates = np.sort(ticker_rows["Prediction_Date"].unique())
+        if len(dates) > window_sessions:
+            cutoffs[ticker] = pd.Timestamp(dates[-window_sessions])
+        elif len(dates):
+            cutoffs[ticker] = pd.Timestamp(dates[0])
+    ticker_cutoff = eligible["Ticker"].map(cutoffs)
+    eligible = eligible[eligible["Prediction_Date"] >= ticker_cutoff]
+    return eligible.copy()
+
+
+def split_recency_validation_fold(
+    train, outer_test_start, horizon=1, validation_fraction=0.2
+):
+    """Split an outer training fold into past-only fit and validation rows."""
+    if not 0 < validation_fraction < 1:
+        raise ValueError("validation_fraction 0 ile 1 arasında olmalıdır")
+    eligible = restrict_training_window(train, outer_test_start)
+    dates = np.sort(eligible["Prediction_Date"].unique())
+    empty = eligible.iloc[0:0].copy()
+    if len(dates) < 100:
+        return None, empty, empty
+
+    split_index = min(
+        max(int(len(dates) * (1.0 - validation_fraction)), 1), len(dates) - 1
+    )
+    validation_start = pd.Timestamp(dates[split_index])
+    calibration_train = eligible[
+        (eligible["Prediction_Date"] < validation_start)
+        & (eligible["Target_Next_Date"] <= validation_start)
+    ]
+    calibration_valid = eligible[
+        (eligible["Prediction_Date"] >= validation_start)
+        & (eligible["Target_Next_Date"] <= pd.Timestamp(outer_test_start))
+    ]
+    if horizon > 1 and "_Source_Position" in calibration_valid:
+        calibration_valid = calibration_valid[
+            calibration_valid["_Source_Position"] % horizon == 0
+        ]
+    return validation_start, calibration_train.copy(), calibration_valid.copy()
+
+
+def select_past_only_recency_window(
+    train, features, outer_test_start, horizon=1,
+    validation_fraction=0.2, min_train_rows=100, min_validation_rows=100,
+):
+    """Select a fixed training window using only a chronological inner fold.
+
+    Candidate order is intentional: expanding history wins score ties, then
+    the 252-session window, then the 504-session window.
+    """
+    validation_start, calibration_train, calibration_valid = (
+        split_recency_validation_fold(
+            train, outer_test_start, horizon, validation_fraction
+        )
+    )
+    scores = {}
+    if (
+        validation_start is None
+        or len(calibration_valid) < min_validation_rows
+        or calibration_valid["Target_Up"].nunique() < 2
+    ):
+        return None, scores
+
+    best_window = None
+    best_score = -np.inf
+    for window_sessions in (None, *TRAILING_TRAINING_WINDOWS):
+        window_train = restrict_training_window(
+            calibration_train, validation_start, window_sessions
+        )
+        if (
+            len(window_train) < min_train_rows
+            or window_train["Target_Up"].nunique() < 2
+        ):
+            continue
+        model = build_classifiers(
+            window_train["Target_Up"]
+        ).get("xgboost_classifier")
+        if model is None:
+            return None, scores
+        model.fit(window_train[features], window_train["Target_Up"])
+        predicted = (
+            model.predict_proba(calibration_valid[features])[:, 1] >= 0.5
+        ).astype(int)
+        score = balanced_accuracy_score(
+            calibration_valid["Target_Up"], predicted
+        )
+        scores[window_sessions] = float(score)
+        if score > best_score + 1e-12:
+            best_window = window_sessions
+            best_score = score
+    return best_window, scores
 
 
 def split_calibration_fold(
@@ -160,6 +362,46 @@ def split_calibration_fold(
     return calibration_train, calibration_valid
 
 
+def rolling_calibration_folds(
+    train, outer_test_start, horizon=1, n_folds=3, initial_fraction=0.5
+):
+    """Build expanding, non-overlapping calibration forecasts from past rows only."""
+    dates = np.array(sorted(train["Prediction_Date"].unique()))
+    if n_folds < 1 or not 0 < initial_fraction < 1 or len(dates) < 100:
+        return []
+
+    first_validation = min(
+        max(int(len(dates) * initial_fraction), 1), len(dates) - 1
+    )
+    validation_dates = dates[first_validation:]
+    blocks = [block for block in np.array_split(validation_dates, n_folds) if len(block)]
+    outer_test_start = pd.Timestamp(outer_test_start)
+    folds = []
+
+    for index, block in enumerate(blocks):
+        validation_start = pd.Timestamp(block[0])
+        validation_end = (
+            pd.Timestamp(blocks[index + 1][0])
+            if index + 1 < len(blocks)
+            else outer_test_start
+        )
+        fold_train = train[
+            (train["Prediction_Date"] < validation_start)
+            & (train["Target_Next_Date"] <= validation_start)
+        ]
+        fold_valid = train[
+            (train["Prediction_Date"] >= validation_start)
+            & (train["Prediction_Date"] < validation_end)
+            & (train["Target_Next_Date"] <= validation_end)
+        ]
+        if horizon > 1:
+            fold_valid = fold_valid[
+                fold_valid["_Source_Position"] % horizon == 0
+            ]
+        folds.append((validation_start, validation_end, fold_train, fold_valid))
+    return folds
+
+
 def select_training_thresholds(
     train, features, model_name, outer_test_start, horizon=1,
     target_coverages=(0.1, 0.2, 0.3, 0.5),
@@ -171,23 +413,48 @@ def select_training_thresholds(
     no_signal_thresholds = {
         coverage: float("inf") for coverage in target_coverages
     }
-    calibration_train, calibration_valid = split_calibration_fold(
+    calibration_predictions = []
+    for _, _, calibration_train, calibration_valid in rolling_calibration_folds(
         train, outer_test_start, horizon
-    )
-    if (
-        len(calibration_train) < 100
-        or len(calibration_valid) < 120
-        or calibration_train["Target_Up"].nunique() < 2
-        or calibration_valid["Target_Up"].nunique() < 2
     ):
-        return 0.5, no_signal_thresholds
+        if (
+            len(calibration_train) < 100
+            or len(calibration_valid) < 120
+            or calibration_train["Target_Up"].nunique() < 2
+            or calibration_valid["Target_Up"].nunique() < 2
+        ):
+            continue
+        model = build_classifiers(calibration_train["Target_Up"]).get(model_name)
+        if model is None:
+            continue
+        model.fit(calibration_train[features], calibration_train["Target_Up"])
+        probabilities = model.predict_proba(calibration_valid[features])[:, 1]
+        calibration_predictions.append(
+            (probabilities, calibration_valid["Target_Up"].to_numpy())
+        )
+    if not calibration_predictions:
+        # Preserve a small-data fallback without using outer-test rows.
+        calibration_train, calibration_valid = split_calibration_fold(
+            train, outer_test_start, horizon
+        )
+        if (
+            len(calibration_train) < 100
+            or len(calibration_valid) < 120
+            or calibration_train["Target_Up"].nunique() < 2
+            or calibration_valid["Target_Up"].nunique() < 2
+        ):
+            return 0.5, no_signal_thresholds
+        model = build_classifiers(calibration_train["Target_Up"]).get(model_name)
+        if model is None:
+            return 0.5, no_signal_thresholds
+        model.fit(calibration_train[features], calibration_train["Target_Up"])
+        calibration_predictions.append((
+            model.predict_proba(calibration_valid[features])[:, 1],
+            calibration_valid["Target_Up"].to_numpy(),
+        ))
 
-    model = build_classifiers(calibration_train["Target_Up"]).get(model_name)
-    if model is None:
-        return 0.5, no_signal_thresholds
-    model.fit(calibration_train[features], calibration_train["Target_Up"])
-    probabilities = model.predict_proba(calibration_valid[features])[:, 1]
-    actual = calibration_valid["Target_Up"].to_numpy()
+    probabilities = np.concatenate([fold[0] for fold in calibration_predictions])
+    actual = np.concatenate([fold[1] for fold in calibration_predictions])
     candidates = np.round(np.linspace(0.25, 0.75, 21), 3)
     scores = [
         balanced_accuracy_score(actual, probabilities >= threshold)
@@ -289,6 +556,15 @@ def run_unseen_ticker_benchmark(
     extended_features = base_features + [
         feature for feature in EXTENDED_FEATURES if feature in panel.columns
     ]
+    feature_sets = [
+        ("base", base_features),
+        ("extended", extended_features),
+    ]
+    if all(feature in panel.columns for feature in BIST_BANK_PEER_FEATURES):
+        feature_sets.append((
+            "extended_sector",
+            extended_features + list(BIST_BANK_PEER_FEATURES),
+        ))
     dates = np.array(sorted(panel["Prediction_Date"].unique()))
     first_test = max(40, int(initial_train_sessions))
     if len(dates) <= first_test:
@@ -325,28 +601,114 @@ def run_unseen_ticker_benchmark(
                     np.full(len(test), majority, dtype=int), None, None, None, None
                 ),
             }
-            for feature_tag, model_features in (
-                ("base", base_features), ("extended", extended_features)
+            training_metadata_by_model = {
+                name: {
+                    "Training_Samples": len(train),
+                    "Training_Tickers": train["Ticker"].nunique(),
+                    "Training_Label_Cutoff_Date": train["Target_Next_Date"].max(),
+                    "Training_Window_Sessions": np.nan,
+                }
+                for name in prediction_sets
+            }
+            predicted_returns_by_model = {}
+            regression_train = train.dropna(
+                subset=base_features + ["Target_Next_Return"]
+            )
+            if (
+                XGBRegressor is not None
+                and len(regression_train) >= 100
             ):
+                return_model = XGBRegressor(
+                    objective="reg:squarederror",
+                    eval_metric="rmse",
+                    n_estimators=50,
+                    max_depth=2,
+                    learning_rate=0.025,
+                    min_child_weight=8,
+                    subsample=0.8,
+                    colsample_bytree=0.8,
+                    reg_alpha=0.1,
+                    reg_lambda=5.0,
+                    random_state=42,
+                    n_jobs=1,
+                    verbosity=0,
+                )
+                return_model.fit(
+                    regression_train[base_features],
+                    regression_train["Target_Next_Return"],
+                )
+                predicted_returns = np.asarray(
+                    return_model.predict(test[base_features]), dtype=float
+                )
+                model_name = "xgboost_regressor_sign_pooled_unseen_ticker"
+                prediction_sets[model_name] = (
+                    regression_return_to_direction(predicted_returns),
+                    None,
+                    0.0,
+                    np.ones(len(test), dtype=bool),
+                    None,
+                )
+                predicted_returns_by_model[model_name] = predicted_returns
+                training_metadata_by_model[model_name] = {
+                    "Training_Samples": len(regression_train),
+                    "Training_Tickers": regression_train["Ticker"].nunique(),
+                    "Training_Label_Cutoff_Date": (
+                        regression_train["Target_Next_Date"].max()
+                    ),
+                    "Training_Window_Sessions": np.nan,
+                }
+            for feature_tag, model_features in feature_sets:
                 for model_name, model in build_classifiers(y_train).items():
                     model.fit(train[model_features], y_train)
                     probability = model.predict_proba(test[model_features])[:, 1]
-                    suffix = (
-                        "_pooled_unseen_ticker" if feature_tag == "base"
-                        else "_extended_pooled_unseen_ticker"
-                    )
+                    suffix = {
+                        "base": "_pooled_unseen_ticker",
+                        "extended": "_extended_pooled_unseen_ticker",
+                        "extended_sector": "_extended_sector_pooled_unseen_ticker",
+                    }[feature_tag]
                     prediction_sets[model_name + suffix] = (
                         (probability >= 0.5).astype(int), probability,
                         0.5, np.ones(len(test), dtype=bool), None,
                     )
-                    if feature_tag == "extended":
+                    if feature_tag == "base" and model_name == "xgboost_classifier":
+                        threshold, confidence_thresholds = select_training_thresholds(
+                            train, model_features, model_name, start_date, horizon,
+                            target_coverages,
+                        )
+                        calibrated_name = (
+                            "xgboost_classifier_calibrated_base_"
+                            "pooled_unseen_ticker"
+                        )
+                        prediction_sets[calibrated_name] = (
+                            (probability >= threshold).astype(int), probability,
+                            threshold, np.ones(len(test), dtype=bool), None,
+                        )
+                        for target_coverage, confidence_threshold in (
+                            confidence_thresholds.items()
+                        ):
+                            coverage_label = f"{target_coverage * 100:g}pct"
+                            selective_name = (
+                                f"xgboost_classifier_selective_{coverage_label}_"
+                                "base_pooled_unseen_ticker"
+                            )
+                            prediction_sets[selective_name] = (
+                                (probability >= 0.5).astype(int), probability, 0.5,
+                                np.abs(probability - 0.5) >= confidence_threshold,
+                                confidence_threshold,
+                            )
+                    if feature_tag in {"extended", "extended_sector"}:
                         threshold, confidence_thresholds = select_training_thresholds(
                             train, model_features, model_name, start_date, horizon,
                             target_coverages,
                         )
                         if model_name == "xgboost_classifier":
-                            prediction_sets[
+                            calibrated_name = (
                                 "xgboost_classifier_calibrated_extended_pooled_unseen_ticker"
+                                if feature_tag == "extended"
+                                else "xgboost_classifier_calibrated_extended_sector_pooled_unseen_ticker"
+                            )
+                            prediction_sets[
+                                calibrated_name
                             ] = (
                                 (probability >= threshold).astype(int), probability,
                                 threshold, np.ones(len(test), dtype=bool), None,
@@ -355,13 +717,109 @@ def run_unseen_ticker_benchmark(
                             coverage_label = f"{target_coverage * 100:g}pct"
                             selective_name = (
                                 f"{model_name}_selective_{coverage_label}_"
-                                "extended_pooled_unseen_ticker"
+                                f"{feature_tag}_pooled_unseen_ticker"
                             )
                             prediction_sets[selective_name] = (
                                 (probability >= 0.5).astype(int), probability, 0.5,
                                 np.abs(probability - 0.5) >= confidence_threshold,
                                 confidence_threshold,
                             )
+            for name in prediction_sets:
+                training_metadata_by_model.setdefault(name, {
+                    "Training_Samples": len(train),
+                    "Training_Tickers": train["Ticker"].nunique(),
+                    "Training_Label_Cutoff_Date": (
+                        train["Target_Next_Date"].max()
+                    ),
+                    "Training_Window_Sessions": np.nan,
+                })
+            for window_sessions in TRAILING_TRAINING_WINDOWS:
+                window_train = restrict_training_window(
+                    train, start_date, window_sessions
+                )
+                if (
+                    len(window_train) < 100
+                    or window_train["Target_Up"].nunique() < 2
+                ):
+                    continue
+                xgb_model = build_classifiers(
+                    window_train["Target_Up"]
+                ).get("xgboost_classifier")
+                if xgb_model is None:
+                    continue
+                xgb_model.fit(
+                    window_train[base_features], window_train["Target_Up"]
+                )
+                probability = xgb_model.predict_proba(test[base_features])[:, 1]
+                model_name = (
+                    f"xgboost_classifier_trailing_{window_sessions}_"
+                    "pooled_unseen_ticker"
+                )
+                prediction_sets[model_name] = (
+                    (probability >= 0.5).astype(int), probability,
+                    0.5, np.ones(len(test), dtype=bool), None,
+                )
+                training_metadata_by_model[model_name] = {
+                    "Training_Samples": len(window_train),
+                    "Training_Tickers": window_train["Ticker"].nunique(),
+                    "Training_Label_Cutoff_Date": (
+                        window_train["Target_Next_Date"].max()
+                    ),
+                    "Training_Window_Sessions": window_sessions,
+                }
+
+            selected_window, validation_window_scores = (
+                select_past_only_recency_window(
+                    train, base_features, start_date, horizon
+                )
+            )
+            nested_train = restrict_training_window(
+                train, start_date, selected_window
+            )
+            if (
+                len(nested_train) >= 100
+                and nested_train["Target_Up"].nunique() >= 2
+            ):
+                nested_model = build_classifiers(
+                    nested_train["Target_Up"]
+                ).get("xgboost_classifier")
+                if nested_model is not None:
+                    nested_model.fit(
+                        nested_train[base_features], nested_train["Target_Up"]
+                    )
+                    probability = nested_model.predict_proba(
+                        test[base_features]
+                    )[:, 1]
+                    model_name = (
+                        "xgboost_classifier_nested_recency_"
+                        "pooled_unseen_ticker"
+                    )
+                    prediction_sets[model_name] = (
+                        (probability >= 0.5).astype(int), probability,
+                        0.5, np.ones(len(test), dtype=bool), None,
+                    )
+                    selected_window_name = (
+                        "expanding" if selected_window is None
+                        else f"trailing_{selected_window}"
+                    )
+                    training_metadata_by_model[model_name] = {
+                        "Training_Samples": len(nested_train),
+                        "Training_Tickers": nested_train["Ticker"].nunique(),
+                        "Training_Label_Cutoff_Date": (
+                            nested_train["Target_Next_Date"].max()
+                        ),
+                        "Training_Window_Sessions": selected_window,
+                        "Selected_Training_Window": selected_window_name,
+                        "Validation_BA_Expanding": validation_window_scores.get(
+                            None, np.nan
+                        ),
+                        "Validation_BA_Trailing_252": validation_window_scores.get(
+                            252, np.nan
+                        ),
+                        "Validation_BA_Trailing_504": validation_window_scores.get(
+                            504, np.nan
+                        ),
+                    }
 
             for model_name, (
                 predicted, probability, threshold, selected, confidence_threshold
@@ -375,19 +833,71 @@ def run_unseen_ticker_benchmark(
                         "Target_Date": row["Target_Next_Date"],
                         "Ticker_Fold": group_fold,
                         "Time_Fold": time_fold,
-                        "Training_Tickers": len(train["Ticker"].unique()),
-                        "Training_Samples": len(train),
-                        "Training_Label_Cutoff_Date": train["Target_Next_Date"].max(),
+                        **training_metadata_by_model[model_name],
                         "Actual_Up": int(y_test[idx]),
                         "Predicted_Up": int(predicted[idx]),
                         "Probability_Up": (
                             float(probability[idx]) if probability is not None else np.nan
                         ),
+                        "Predicted_Return": (
+                            float(predicted_returns_by_model[model_name][idx])
+                            if model_name in predicted_returns_by_model else np.nan
+                        ),
+                        "Actual_Next_Return": (
+                            float(row["Target_Next_Return"])
+                            if model_name in predicted_returns_by_model else np.nan
+                        ),
                         "Decision_Threshold": threshold,
+                        "Decision_Threshold_Type": decision_threshold_type(
+                            model_name, threshold
+                        ),
                         "Confidence_Threshold": confidence_threshold,
                         "Selected": (
                             bool(selected[idx]) if selected is not None else True
                         ),
+                    })
+            for ticker, ticker_test in test.groupby("Ticker", sort=False):
+                ticker_train = per_ticker_history_training(
+                    panel, ticker, start_date
+                )
+                if (
+                    len(ticker_train) < 100
+                    or ticker_train["Target_Up"].nunique() < 2
+                ):
+                    continue
+                ticker_model = build_classifiers(
+                    ticker_train["Target_Up"]
+                ).get("xgboost_classifier")
+                if ticker_model is None:
+                    continue
+                ticker_model.fit(
+                    ticker_train[base_features], ticker_train["Target_Up"]
+                )
+                ticker_probability = ticker_model.predict_proba(
+                    ticker_test[base_features]
+                )[:, 1]
+                for idx, (_, row) in enumerate(ticker_test.iterrows()):
+                    records.append({
+                        "Ticker": row["Ticker"],
+                        "Horizon_Sessions": horizon,
+                        "Model": "xgboost_classifier_per_ticker_history",
+                        "Prediction_Date": row["Prediction_Date"],
+                        "Target_Date": row["Target_Next_Date"],
+                        "Ticker_Fold": group_fold,
+                        "Time_Fold": time_fold,
+                        "Training_Tickers": 1,
+                        "Training_Samples": len(ticker_train),
+                        "Training_Label_Cutoff_Date": (
+                            ticker_train["Target_Next_Date"].max()
+                        ),
+                        "Training_Window_Sessions": np.nan,
+                        "Actual_Up": int(row["Target_Up"]),
+                        "Predicted_Up": int(ticker_probability[idx] >= 0.5),
+                        "Probability_Up": float(ticker_probability[idx]),
+                        "Decision_Threshold": 0.5,
+                        "Decision_Threshold_Type": "probability",
+                        "Confidence_Threshold": np.nan,
+                        "Selected": True,
                     })
             print(
                 f"H{horizon} group {group_fold}/{len(ticker_groups)} "
@@ -457,6 +967,8 @@ def main():
         panel = filter_market_panel(panel, args.market)
         if panel["Ticker"].nunique() < 2:
             raise RuntimeError(f"{args.market} pazarında en az iki uygun hisse gerekli.")
+        if args.market == "bist":
+            panel = add_bist_bank_peer_features(panel)
         all_predictions.append(run_unseen_ticker_benchmark(
             panel, horizon, args.initial_train_sessions,
             args.ticker_folds, args.time_folds, args.target_coverages,

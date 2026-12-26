@@ -16,11 +16,22 @@ from benchmark_direction import (
     walk_forward_direction,
 )
 from benchmark_direction_panel import (
+    BASE_FEATURES,
     EXTENDED_FEATURES,
+    BIST_BANK_PEER_FEATURES,
+    add_bist_bank_peer_features,
     add_extended_direction_features,
+    decision_threshold_type,
     filter_market_panel,
     make_ticker_folds,
+    per_ticker_history_training,
+    restrict_training_window,
+    regression_return_to_direction,
+    run_unseen_ticker_benchmark,
     select_training_thresholds,
+    select_past_only_recency_window,
+    rolling_calibration_folds,
+    split_recency_validation_fold,
     summarize_selective_predictions,
     split_calibration_fold,
     split_panel_fold,
@@ -156,6 +167,101 @@ class TestPriceCache(unittest.TestCase):
 
 
 class TestUnseenTickerSplits(unittest.TestCase):
+    def test_rolling_calibration_folds_use_only_resolved_past_rows(self):
+        dates = pd.bdate_range("2020-01-01", periods=1000)
+        frame = pd.DataFrame({
+            "Prediction_Date": dates[:-1],
+            "Target_Next_Date": dates[1:],
+            "_Source_Position": np.arange(len(dates) - 1),
+            "Target_Up": np.arange(len(dates) - 1) % 2,
+        })
+        outer_test_start = dates[-1]
+
+        folds = rolling_calibration_folds(
+            frame, outer_test_start, horizon=1, n_folds=3
+        )
+
+        self.assertEqual(len(folds), 3)
+        previous_end = None
+        for start, end, calibration_train, calibration_valid in folds:
+            self.assertLess(calibration_train.Prediction_Date.max(), start)
+            self.assertLessEqual(calibration_train.Target_Next_Date.max(), start)
+            self.assertGreaterEqual(calibration_valid.Prediction_Date.min(), start)
+            self.assertLess(calibration_valid.Prediction_Date.max(), end)
+            self.assertLessEqual(calibration_valid.Target_Next_Date.max(), end)
+            self.assertLessEqual(end, outer_test_start)
+            if previous_end is not None:
+                self.assertEqual(start, previous_end)
+            previous_end = end
+
+    def test_threshold_aggregates_multiple_rolling_validation_windows(self):
+        dates = pd.bdate_range("2020-01-01", periods=1000)
+        frame = pd.DataFrame({
+            "Prediction_Date": dates[:-1],
+            "Target_Next_Date": dates[1:],
+            "_Source_Position": np.arange(len(dates) - 1),
+            "Target_Up": np.arange(len(dates) - 1) % 2,
+            "Feature": np.arange(len(dates) - 1, dtype=float),
+        }, index=dates[:-1])
+
+        class RecordingProbabilityModel:
+            fit_end_dates = []
+            validation_start_dates = []
+
+            def fit(self, x, y):
+                self.fit_end_dates.append(x.index.max())
+                return self
+
+            def predict_proba(self, x):
+                self.validation_start_dates.append(x.index.min())
+                return np.tile([0.49, 0.51], (len(x), 1))
+
+        RecordingProbabilityModel.fit_end_dates = []
+        RecordingProbabilityModel.validation_start_dates = []
+        model = RecordingProbabilityModel()
+        with patch(
+            "benchmark_direction_panel.build_classifiers",
+            return_value={"fake": model},
+        ) as builder:
+            decision_threshold, confidence_thresholds = select_training_thresholds(
+                frame, ["Feature"], "fake", dates[-1], horizon=1,
+                target_coverages=(0.1,),
+            )
+
+        self.assertEqual(builder.call_count, 3)
+        self.assertEqual(len(model.fit_end_dates), 3)
+        self.assertEqual(len(model.validation_start_dates), 3)
+        self.assertTrue(all(
+            fit_end < valid_start
+            for fit_end, valid_start in zip(
+                model.fit_end_dates, model.validation_start_dates
+            )
+        ))
+        self.assertGreaterEqual(decision_threshold, 0.25)
+        self.assertLessEqual(decision_threshold, 0.75)
+        self.assertIn(0.1, confidence_thresholds)
+
+    def test_rolling_calibration_falls_back_without_enough_history(self):
+        dates = pd.bdate_range("2024-01-01", periods=80)
+        frame = pd.DataFrame({
+            "Prediction_Date": dates[:-1],
+            "Target_Next_Date": dates[1:],
+            "_Source_Position": np.arange(len(dates) - 1),
+            "Target_Up": np.arange(len(dates) - 1) % 2,
+            "Feature": np.arange(len(dates) - 1, dtype=float),
+        })
+
+        with patch("benchmark_direction_panel.build_classifiers") as builder:
+            decision_threshold, confidence_thresholds = select_training_thresholds(
+                frame, ["Feature"], "fake", dates[-1], horizon=1,
+                target_coverages=(0.1, 0.2),
+            )
+
+        self.assertEqual(decision_threshold, 0.5)
+        self.assertTrue(np.isinf(confidence_thresholds[0.1]))
+        self.assertTrue(np.isinf(confidence_thresholds[0.2]))
+        builder.assert_not_called()
+
     def test_training_calibration_and_selective_coverage_are_reported(self):
         dates = pd.bdate_range("2020-01-01", periods=1000)
         train = pd.DataFrame({
@@ -298,6 +404,67 @@ class TestUnseenTickerSplits(unittest.TestCase):
                 changed_features.loc[future_start - 1, feature],
             )
 
+    def test_bank_peer_returns_exclude_the_current_bank_ticker(self):
+        panel = pd.DataFrame({
+            "Prediction_Date": pd.to_datetime(["2025-01-02"] * 4),
+            "Ticker": ["BANK_A", "BANK_B", "BANK_C", "OTHER"],
+            "Return_1d": [0.30, 0.10, -0.10, 0.02],
+            "Return_5d": [0.50, 0.20, 0.00, 0.03],
+            "Return_20d": [0.70, 0.30, 0.10, 0.04],
+        })
+
+        features = add_bist_bank_peer_features(
+            panel, bank_tickers={"BANK_A", "BANK_B", "BANK_C"}
+        ).set_index("Ticker")
+
+        self.assertAlmostEqual(features.loc["BANK_A", "BIST_Bank_Peer_Return_1d"], 0.0)
+        self.assertAlmostEqual(features.loc["BANK_A", "BIST_Bank_Relative_Return_1d"], 0.30)
+        self.assertAlmostEqual(features.loc["BANK_B", "BIST_Bank_Peer_Return_5d"], 0.25)
+        self.assertAlmostEqual(features.loc["OTHER", "BIST_Bank_Peer_Return_20d"], (0.70 + 0.30 + 0.10) / 3)
+        self.assertEqual(len(BIST_BANK_PEER_FEATURES), 6)
+
+    def test_bank_peer_features_do_not_use_future_dates(self):
+        panel = pd.DataFrame({
+            "Prediction_Date": pd.to_datetime([
+                "2025-01-02", "2025-01-02", "2025-01-02",
+                "2025-01-03", "2025-01-03", "2025-01-03",
+            ]),
+            "Ticker": ["BANK_A", "BANK_B", "OTHER"] * 2,
+            "Return_1d": [0.01, 0.02, 0.03, 0.04, 0.05, 0.06],
+            "Return_5d": [0.10, 0.20, 0.30, 0.40, 0.50, 0.60],
+            "Return_20d": [0.11, 0.21, 0.31, 0.41, 0.51, 0.61],
+        })
+        future_changed = panel.copy()
+        future_mask = future_changed["Prediction_Date"] > pd.Timestamp("2025-01-02")
+        future_changed.loc[future_mask, ["Return_1d", "Return_5d", "Return_20d"]] = 10.0
+
+        original = add_bist_bank_peer_features(
+            panel, bank_tickers={"BANK_A", "BANK_B"}
+        )
+        changed = add_bist_bank_peer_features(
+            future_changed, bank_tickers={"BANK_A", "BANK_B"}
+        )
+        first_day = original["Prediction_Date"] == pd.Timestamp("2025-01-02")
+        for feature in BIST_BANK_PEER_FEATURES:
+            np.testing.assert_allclose(
+                original.loc[first_day, feature].to_numpy(),
+                changed.loc[first_day, feature].to_numpy(),
+            )
+
+    def test_bank_peer_features_use_neutral_fallback_with_too_few_peers(self):
+        panel = pd.DataFrame({
+            "Prediction_Date": pd.to_datetime(["2025-01-02", "2025-01-02"]),
+            "Ticker": ["BANK_A", "OTHER"],
+            "Return_1d": [0.04, 0.02],
+            "Return_5d": [0.10, 0.03],
+            "Return_20d": [0.20, 0.05],
+        })
+
+        features = add_bist_bank_peer_features(panel, bank_tickers={"BANK_A"})
+        self.assertFalse(features[list(BIST_BANK_PEER_FEATURES)].isna().any().any())
+        self.assertEqual(features.loc[0, "BIST_Bank_Peer_Return_1d"], 0.0)
+        self.assertAlmostEqual(features.loc[0, "BIST_Bank_Relative_Return_1d"], 0.04)
+
     def test_every_ticker_is_held_out_once(self):
         tickers = [f"T{i}" for i in range(11)]
         folds = make_ticker_folds(tickers, n_folds=5)
@@ -335,6 +502,315 @@ class TestUnseenTickerSplits(unittest.TestCase):
         self.assertTrue((train.Target_Next_Date <= pd.Timestamp("2025-01-03")).all())
         self.assertEqual(list(test.Ticker), ["HELDOUT"])
         self.assertEqual(list(test.Prediction_Date), [pd.Timestamp("2025-01-03")])
+
+    def test_training_windows_use_distinct_past_sessions_with_resolved_labels(self):
+        dates = pd.bdate_range("2023-01-02", periods=700)
+        frame = pd.DataFrame([
+            {
+                "Ticker": ticker,
+                "Prediction_Date": dates[position],
+                "Target_Next_Date": dates[position + 5],
+                "Target_Up": position % 2,
+            }
+            for ticker in ("A", "B", "C")
+            for position in range(len(dates) - 5)
+        ])
+        outer_test_start = dates[650]
+
+        expanding = restrict_training_window(frame, outer_test_start)
+        trailing_252 = restrict_training_window(frame, outer_test_start, 252)
+        trailing_504 = restrict_training_window(frame, outer_test_start, 504)
+
+        self.assertEqual(expanding["Prediction_Date"].nunique(), 646)
+        for windowed, expected_sessions in (
+            (trailing_252, 252),
+            (trailing_504, 504),
+        ):
+            self.assertEqual(
+                windowed["Prediction_Date"].nunique(), expected_sessions
+            )
+            self.assertTrue(
+                (windowed["Prediction_Date"] < outer_test_start).all()
+            )
+            self.assertTrue(
+                (windowed["Target_Next_Date"] <= outer_test_start).all()
+            )
+            self.assertEqual(windowed["Target_Next_Date"].max(), outer_test_start)
+            self.assertEqual(len(windowed), expected_sessions * 3)
+
+    def test_training_windows_count_sessions_per_ticker_calendar(self):
+        dates = pd.bdate_range("2025-01-02", periods=12)
+        rows = []
+        for position in range(9):
+            rows.append({
+                "Ticker": "A",
+                "Prediction_Date": dates[position],
+                "Target_Next_Date": (
+                    dates[11] if position == 8 else dates[position + 1]
+                ),
+                "Target_Up": position % 2,
+            })
+        for position in range(2, 10):
+            rows.append({
+                "Ticker": "B",
+                "Prediction_Date": dates[position],
+                "Target_Next_Date": dates[position + 1],
+                "Target_Up": position % 2,
+            })
+        frame = pd.DataFrame(rows)
+        outer_test_start = dates[10]
+
+        windowed = restrict_training_window(frame, outer_test_start, 3)
+
+        self.assertEqual(windowed.groupby("Ticker")["Prediction_Date"].nunique().to_dict(), {
+            "A": 3,
+            "B": 3,
+        })
+        self.assertEqual(
+            set(windowed.loc[windowed["Ticker"] == "A", "Prediction_Date"]),
+            set(dates[5:8]),
+        )
+        self.assertEqual(
+            set(windowed.loc[windowed["Ticker"] == "B", "Prediction_Date"]),
+            set(dates[7:10]),
+        )
+        self.assertTrue((windowed["Prediction_Date"] < outer_test_start).all())
+        self.assertTrue((windowed["Target_Next_Date"] <= outer_test_start).all())
+
+    def test_recency_validation_is_nested_inside_outer_training_boundary(self):
+        dates = pd.bdate_range("2023-01-02", periods=700)
+        train = pd.DataFrame([
+            {
+                "Ticker": ticker,
+                "Prediction_Date": dates[position],
+                "Target_Next_Date": dates[position + 5],
+                "_Source_Position": position,
+                "Target_Up": position % 2,
+                "Feature": float(position),
+            }
+            for ticker in ("A", "B", "C", "D", "E")
+            for position in range(len(dates) - 5)
+        ]).set_index("Prediction_Date", drop=False)
+        outer_test_start = dates[650]
+
+        validation_start, calibration_train, calibration_valid = (
+            split_recency_validation_fold(
+                train, outer_test_start, horizon=5
+            )
+        )
+
+        self.assertIsNotNone(validation_start)
+        self.assertLess(calibration_train.Prediction_Date.max(), validation_start)
+        self.assertLessEqual(
+            calibration_train.Target_Next_Date.max(), validation_start
+        )
+        self.assertGreaterEqual(
+            calibration_valid.Prediction_Date.min(), validation_start
+        )
+        self.assertLess(calibration_valid.Prediction_Date.max(), outer_test_start)
+        self.assertLessEqual(
+            calibration_valid.Target_Next_Date.max(), outer_test_start
+        )
+        self.assertTrue(
+            (calibration_valid._Source_Position % 5 == 0).all()
+        )
+
+    def test_recency_window_selection_ties_prefer_expanding_history(self):
+        dates = pd.bdate_range("2023-01-02", periods=700)
+        train = pd.DataFrame([
+            {
+                "Ticker": ticker,
+                "Prediction_Date": dates[position],
+                "Target_Next_Date": dates[position + 5],
+                "_Source_Position": position,
+                "Target_Up": position % 2,
+                "Feature": float(position),
+            }
+            for ticker in ("A", "B", "C", "D", "E")
+            for position in range(len(dates) - 5)
+        ]).set_index("Prediction_Date", drop=False)
+        outer_test_start = dates[650]
+        fit_date_ranges = []
+
+        class ConstantProbabilityModel:
+            def fit(self, features, target):
+                fit_date_ranges.append((features.index.min(), features.index.max()))
+                return self
+
+            def predict_proba(self, features):
+                return np.tile([0.49, 0.51], (len(features), 1))
+
+        model = ConstantProbabilityModel()
+        with patch(
+            "benchmark_direction_panel.build_classifiers",
+            return_value={"xgboost_classifier": model},
+        ) as builder:
+            selected_window, scores = select_past_only_recency_window(
+                train, ["Feature"], outer_test_start, horizon=5
+            )
+
+        validation_start, _, _ = split_recency_validation_fold(
+            train, outer_test_start, horizon=5
+        )
+        self.assertIsNone(selected_window)
+        self.assertEqual(set(scores), {None, 252, 504})
+        self.assertEqual(len(set(scores.values())), 1)
+        self.assertEqual(builder.call_count, 3)
+        self.assertEqual(len(fit_date_ranges), 3)
+        self.assertTrue(all(end < validation_start for _, end in fit_date_ranges))
+
+    def test_per_ticker_history_uses_only_own_resolved_past_rows(self):
+        dates = pd.bdate_range("2025-01-02", periods=20)
+        panel = pd.DataFrame([
+            {
+                "Ticker": ticker,
+                "Prediction_Date": dates[position],
+                "Target_Next_Date": dates[position + 5],
+                "Target_Up": position % 2,
+            }
+            for ticker in ("KNOWN", "OTHER")
+            for position in range(len(dates) - 5)
+        ])
+        outer_test_start = dates[15]
+
+        training = per_ticker_history_training(
+            panel, "KNOWN", outer_test_start
+        )
+
+        self.assertEqual(set(training["Ticker"]), {"KNOWN"})
+        self.assertTrue(
+            (training["Prediction_Date"] < outer_test_start).all()
+        )
+        self.assertTrue(
+            (training["Target_Next_Date"] <= outer_test_start).all()
+        )
+        self.assertEqual(training["Target_Next_Date"].max(), outer_test_start)
+        self.assertEqual(len(training), 11)
+
+    def test_regression_return_sign_maps_zero_to_down(self):
+        directions = regression_return_to_direction([-0.02, 0.0, 0.015])
+        np.testing.assert_array_equal(directions, [0, 0, 1])
+
+    def test_decision_threshold_types_identify_each_unit(self):
+        self.assertEqual(
+            decision_threshold_type(
+                "xgboost_regressor_sign_pooled_unseen_ticker", 0.0
+            ),
+            "return_fraction",
+        )
+        self.assertEqual(
+            decision_threshold_type("xgboost_classifier_pooled_unseen_ticker", 0.5),
+            "probability",
+        )
+        self.assertEqual(
+            decision_threshold_type("baseline_always_up", None), "none"
+        )
+
+    def test_base_xgb_calibration_is_separate_and_keeps_fixed_predictions(self):
+        dates = pd.bdate_range("2024-01-02", periods=130)
+        rows = []
+        for ticker_index, ticker in enumerate(("A", "B", "C")):
+            for position in range(len(dates) - 1):
+                row = {
+                    "Ticker": ticker,
+                    "Prediction_Date": dates[position],
+                    "Target_Next_Date": dates[position + 1],
+                    "_Source_Position": position,
+                    "Target_Up": position % 2,
+                    "Target_Next_Return": (position - 60) / 1000.0,
+                }
+                row.update({
+                    feature: (position + ticker_index) / 100.0
+                    for feature in BASE_FEATURES
+                })
+                rows.append(row)
+        panel = pd.DataFrame(rows)
+
+        class FixedProbabilityModel:
+            def fit(self, features, target):
+                return self
+
+            def predict_proba(self, features):
+                return np.tile([0.4, 0.6], (len(features), 1))
+
+        with (
+            patch(
+                "benchmark_direction_panel.build_classifiers",
+                side_effect=lambda _target: {
+                    "xgboost_classifier": FixedProbabilityModel()
+                },
+            ),
+            patch(
+                "benchmark_direction_panel.select_training_thresholds",
+                return_value=(0.65, {0.1: 0.08, 0.2: 0.12}),
+            ),
+            patch("benchmark_direction_panel.XGBRegressor", None),
+        ):
+            predictions = run_unseen_ticker_benchmark(
+                panel,
+                horizon=1,
+                initial_train_sessions=110,
+                ticker_folds=3,
+                time_folds=1,
+                target_coverages=(0.1, 0.2),
+            )
+
+        fixed = predictions[
+            predictions["Model"] == "xgboost_classifier_pooled_unseen_ticker"
+        ]
+        calibrated = predictions[
+            predictions["Model"]
+            == "xgboost_classifier_calibrated_base_pooled_unseen_ticker"
+        ]
+        selective_10 = predictions[
+            predictions["Model"]
+            == "xgboost_classifier_selective_10pct_base_pooled_unseen_ticker"
+        ]
+
+        self.assertFalse(fixed.empty)
+        self.assertFalse(calibrated.empty)
+        self.assertFalse(selective_10.empty)
+        self.assertTrue((fixed["Decision_Threshold"] == 0.5).all())
+        self.assertTrue((calibrated["Decision_Threshold"] == 0.65).all())
+        self.assertTrue(
+            (calibrated["Decision_Threshold_Type"] == "probability").all()
+        )
+        self.assertTrue((fixed["Predicted_Up"] == 1).all())
+        self.assertTrue((calibrated["Predicted_Up"] == 0).all())
+        self.assertTrue(
+            np.allclose(fixed["Probability_Up"], calibrated["Probability_Up"])
+        )
+
+    def test_regressor_fold_uses_existing_purged_outer_training_rows(self):
+        dates = pd.bdate_range("2025-01-02", periods=25)
+        frame = pd.DataFrame([
+            {
+                "Ticker": ticker,
+                "Prediction_Date": dates[position],
+                "Target_Next_Date": dates[position + 5],
+                "_Source_Position": position,
+                "Target_Up": int(position % 2 == 0),
+                "Target_Next_Return": (position - 7) / 1000.0,
+            }
+            for ticker in ("TRAIN", "HELDOUT")
+            for position in range(20)
+        ])
+        outer_test_start = dates[15]
+        outer_test_end = dates[20]
+
+        train, test = split_panel_fold(
+            frame, ["HELDOUT"], outer_test_start, outer_test_end, horizon=5
+        )
+
+        self.assertEqual(set(train["Ticker"]), {"TRAIN"})
+        self.assertTrue((train["Prediction_Date"] < outer_test_start).all())
+        self.assertTrue(
+            (train["Target_Next_Date"] <= outer_test_start).all()
+        )
+        self.assertEqual(train["Target_Next_Date"].max(), outer_test_start)
+        self.assertEqual(set(test["Ticker"]), {"HELDOUT"})
+        self.assertTrue((test["_Source_Position"] % 5 == 0).all())
+        self.assertEqual(list(test["Prediction_Date"]), [outer_test_start])
 
 
 if __name__ == "__main__":
