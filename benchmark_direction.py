@@ -35,6 +35,12 @@ def parse_args():
     parser.add_argument("--tickers", nargs="+", default=DEFAULT_TICKERS)
     parser.add_argument("--horizons", nargs="+", type=int, choices=(1, 5), default=(1, 5))
     parser.add_argument(
+        "--models", nargs="+",
+        choices=("logistic_balanced", "random_forest_balanced", "xgboost_classifier"),
+        default=None,
+        help="İsteğe bağlı olarak yalnızca seçilen sınıflandırıcıları her adımda yeniden eğit",
+    )
+    parser.add_argument(
         "--initial-train-sessions", type=int, default=252,
         help="Başlangıç eğitimi için gereken geçmiş işlem seansı (varsayılan: 1 yıl)",
     )
@@ -52,6 +58,10 @@ def parse_args():
     parser.add_argument(
         "--refresh-prices", action="store_true",
         help="Fiyat önbelleğini atla ve Yahoo Finance'ten verileri yenile",
+    )
+    parser.add_argument(
+        "--cache-only", action="store_true",
+        help="Ağ/async çağrısı yapmadan mevcut yerel fiyat cache'lerini kullan",
     )
     return parser.parse_args()
 
@@ -137,7 +147,7 @@ def select_past_probability_threshold(history, window=252, min_samples=120):
 
 def walk_forward_direction(
     data, ticker, horizon, initial_train_sessions=252, extra_features=None,
-    sample_mask_column=None, feature_set="price_only",
+    sample_mask_column=None, feature_set="price_only", model_names=None,
 ):
     """Refit at each forecast origin and predict only the next direction.
 
@@ -202,7 +212,13 @@ def walk_forward_direction(
                 np.full(len(test), train_majority, dtype=int), None, None
             ),
         }
-        for name, model in build_classifiers(y_train).items():
+        classifiers = build_classifiers(y_train)
+        if model_names is not None:
+            classifiers = {
+                name: model for name, model in classifiers.items()
+                if name in model_names
+            }
+        for name, model in classifiers.items():
             model.fit(x_train, y_train)
             probabilities = model.predict_proba(x_test)[:, 1]
             prediction_sets[name] = (
@@ -318,22 +334,22 @@ def summarize_direction_predictions(predictions):
     )
 
 
-async def run_benchmark(
-    tickers, horizons, initial_train_sessions=252,
-    price_cache_dir="price_cache", refresh_prices=False, events=None,
-    sector_map=None,
+def _evaluate_benchmark(
+    tickers, horizons, initial_train_sessions, prices_by_ticker, events=None,
+    sector_map=None, model_names=None,
 ):
-    get_prices = lambda ticker: fetch_prices_cached(
-        ticker, cache_dir=price_cache_dir, refresh=refresh_prices
-    )
-    _, bist_index = await get_prices("XU100.IS")
-    _, us_market = await get_prices("SPY")
-    if bist_index.empty or us_market.empty:
+    if model_names and "xgboost_classifier" in model_names and XGBClassifier is None:
+        raise RuntimeError(
+            "XGBoost Classifier is unavailable; install the xgboost dependency first."
+        )
+    bist_index = prices_by_ticker.get("XU100.IS")
+    us_market = prices_by_ticker.get("SPY")
+    if bist_index is None or bist_index.empty or us_market is None or us_market.empty:
         raise RuntimeError("XU100.IS veya SPY verisi alınamadı; yön testi durduruldu.")
 
     rows = []
     for ticker in tickers:
-        _, prices = await get_prices(ticker)
+        prices = prices_by_ticker.get(ticker)
         if prices is None or prices.empty:
             continue
         first_date = pd.Timestamp(prices.index.min())
@@ -378,8 +394,66 @@ async def run_benchmark(
                     extra_features=extra_features,
                     sample_mask_column=sample_mask,
                     feature_set=feature_set,
+                    model_names=model_names,
                 ))
     return pd.DataFrame(rows)
+
+
+def run_cached_benchmark(
+    tickers, horizons, initial_train_sessions=252,
+    price_cache_dir="price_cache", events=None, sector_map=None, model_names=None,
+):
+    """Run against existing local prices without starting an asyncio event loop."""
+    required = list(dict.fromkeys(["XU100.IS", "SPY", *tickers]))
+    prices_by_ticker = {}
+    for ticker in required:
+        cache_path = Path(price_cache_dir) / f"{ticker.upper()}.csv"
+        if not cache_path.is_file():
+            raise RuntimeError(
+                f"{ticker} fiyat cache'i bulunamadı: {cache_path}. "
+                "Önce ağ erişimli fiyat benchmark'ını çalıştır."
+            )
+        try:
+            cached = pd.read_csv(cache_path, index_col=0, parse_dates=True)
+            if cached.empty or "Close" not in cached.columns:
+                raise ValueError("cache boş veya Close sütunu eksik")
+            exchange_tz = (
+                "Europe/Istanbul" if ticker.upper().endswith(".IS")
+                else "America/New_York"
+            )
+            cached.index = pd.to_datetime(cached.index, utc=True).tz_convert(
+                exchange_tz
+            )
+            cached.index.name = "Date"
+        except (OSError, ValueError, pd.errors.ParserError) as exc:
+            raise RuntimeError(f"{ticker} fiyat cache'i okunamadı: {exc}") from exc
+        prices_by_ticker[ticker.upper()] = cached
+        print(f"[{ticker}] Yerel fiyat önbelleği kullanılıyor.")
+    return _evaluate_benchmark(
+        [ticker.upper() for ticker in tickers], horizons,
+        initial_train_sessions, prices_by_ticker,
+        events=events, sector_map=sector_map, model_names=model_names,
+    )
+
+
+async def run_benchmark(
+    tickers, horizons, initial_train_sessions=252,
+    price_cache_dir="price_cache", refresh_prices=False, events=None,
+    sector_map=None, model_names=None,
+):
+    get_prices = lambda ticker: fetch_prices_cached(
+        ticker, cache_dir=price_cache_dir, refresh=refresh_prices
+    )
+    required = list(dict.fromkeys(["XU100.IS", "SPY", *tickers]))
+    prices_by_ticker = {}
+    for ticker in required:
+        _, prices = await get_prices(ticker)
+        prices_by_ticker[ticker.upper()] = prices
+    return _evaluate_benchmark(
+        [ticker.upper() for ticker in tickers], horizons,
+        initial_train_sessions, prices_by_ticker,
+        events=events, sector_map=sector_map, model_names=model_names,
+    )
 
 
 def main():
@@ -392,11 +466,19 @@ def main():
     if args.sector_map_json:
         with open(args.sector_map_json, "r", encoding="utf-8") as file:
             sector_map = json.load(file)
-    predictions = asyncio.run(run_benchmark(
-        [ticker.upper() for ticker in args.tickers], args.horizons,
-        args.initial_train_sessions, args.price_cache_dir, args.refresh_prices,
-        events, sector_map,
-    ))
+    tickers = [ticker.upper() for ticker in args.tickers]
+    if args.cache_only:
+        if args.refresh_prices:
+            raise SystemExit("--cache-only ile --refresh-prices birlikte kullanılamaz.")
+        predictions = run_cached_benchmark(
+            tickers, args.horizons, args.initial_train_sessions,
+            args.price_cache_dir, events, sector_map, args.models,
+        )
+    else:
+        predictions = asyncio.run(run_benchmark(
+            tickers, args.horizons, args.initial_train_sessions,
+            args.price_cache_dir, args.refresh_prices, events, sector_map, args.models,
+        ))
     if predictions.empty:
         raise SystemExit(
             "Yön testi için sonuç üretilemedi. Veri bağlantısını ve uygun hisse geçmişini kontrol et."

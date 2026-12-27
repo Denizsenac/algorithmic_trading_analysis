@@ -11,6 +11,7 @@ import pandas as pd
 
 from benchmark_direction import (
     fetch_prices_cached,
+    run_cached_benchmark,
     select_past_probability_threshold,
     summarize_direction_predictions,
     walk_forward_direction,
@@ -104,12 +105,14 @@ class TestDirectionBenchmark(unittest.TestCase):
             price_rows = walk_forward_direction(
                 data, "TEST", 1, initial_train_sessions=80,
                 sample_mask_column="News_Feed_Available", feature_set="price_only",
+                model_names=["fake"],
             )
             event_rows = walk_forward_direction(
                 data, "TEST", 1, initial_train_sessions=80,
                 extra_features=["Event_Global_Count"],
                 sample_mask_column="News_Feed_Available",
                 feature_set="price_plus_events",
+                model_names=["fake"],
             )
         price_dates = [row["Prediction_Date"] for row in price_rows]
         event_dates = [row["Prediction_Date"] for row in event_rows]
@@ -140,6 +143,24 @@ class TestDirectionBenchmark(unittest.TestCase):
 
 
 class TestPriceCache(unittest.TestCase):
+    def test_cache_only_benchmark_reads_all_required_prices_without_network(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for ticker in ("XU100.IS", "SPY", "TEST"):
+                pd.DataFrame(
+                    {"Close": [100.0, 101.0], "Volume": [1000, 1100]},
+                    index=pd.DatetimeIndex(["2021-01-01", "2021-01-04"], name="Date"),
+                ).to_csv(Path(temp_dir) / f"{ticker}.csv")
+            expected = pd.DataFrame([{"ok": True}])
+            with patch(
+                "benchmark_direction._evaluate_benchmark", return_value=expected
+            ) as evaluate:
+                actual = run_cached_benchmark(["TEST"], [1], price_cache_dir=temp_dir)
+
+        self.assertTrue(actual.equals(expected))
+        prices = evaluate.call_args.args[3]
+        self.assertEqual(set(prices), {"XU100.IS", "SPY", "TEST"})
+        self.assertEqual(str(prices["TEST"].index.tz), "America/New_York")
+
     def test_existing_price_cache_avoids_network_fetch(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             cache = Path(temp_dir) / "TEST.csv"
