@@ -243,6 +243,8 @@ class TestNewsCapture(unittest.TestCase):
             pd.to_datetime(event.first_seen_at, utc=True),
         )
         self.assertTrue(bool(coverage.coverage_complete))
+        self.assertEqual(int(coverage.result_count), 1)
+        self.assertTrue(pd.isna(coverage.coverage_start))
         self.assertEqual(event.availability_basis, "observed_live_after_analysis")
         self.assertEqual(headline.classification_status, "classified")
         self.assertEqual(len(records), 3)
@@ -350,10 +352,13 @@ class TestNewsCapture(unittest.TestCase):
                 )
             saved = pd.read_csv(output)
         event = saved.loc[saved.row_type == "event"].iloc[0]
+        coverage = saved.loc[saved.row_type == "coverage"].iloc[0]
         self.assertEqual(
             FakeNewsFetcher.historical_calls,
             [("AAPL", "2026-01-01", "2026-02-01")],
         )
+        self.assertEqual(coverage.coverage_start, "2026-01-01")
+        self.assertEqual(coverage.coverage_end, "2026-02-01")
         self.assertEqual(
             pd.to_datetime(event.available_at, utc=True),
             pd.to_datetime(event.public_at, utc=True),
@@ -361,6 +366,22 @@ class TestNewsCapture(unittest.TestCase):
         self.assertEqual(
             event.availability_basis, "historical_publication_time_assumed"
         )
+
+    def test_same_historical_window_does_not_duplicate_headlines_or_coverage(self):
+        FakeNewsFetcher.articles = self._articles("Headline A", "Headline B")
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as temp_dir:
+            output = os.path.join(temp_dir, "events.csv")
+            with patch.object(capture_news_events, "NewsFetcher", FakeNewsFetcher):
+                for _ in range(2):
+                    capture_news_events.capture_events(
+                        ["AAPL"], 1, output,
+                        date_from="2026-01-01", date_to="2026-02-01",
+                        headlines_only=True, max_headlines=10,
+                    )
+            saved = pd.read_csv(output)
+
+        self.assertEqual((saved.row_type == "headline").sum(), 2)
+        self.assertEqual((saved.row_type == "coverage").sum(), 1)
 
     def test_completed_ticker_is_checkpointed_if_next_fetch_raises(self):
         FakeNewsFetcher.articles = self._articles("Headline A")

@@ -202,6 +202,15 @@ def capture_events(
             print(f"[{ticker}] Coverage not recorded: news feed unavailable.")
             continue
         available_feeds += 1
+        out_of_range_count = 0
+        if historical_backfill and not news.empty:
+            public_dates = pd.to_datetime(news["Date"], utc=True, errors="coerce")
+            start_bound = pd.Timestamp(date_from, tz="UTC")
+            end_bound = pd.Timestamp(date_to, tz="UTC")
+            in_range = public_dates.ge(start_bound) & public_dates.lt(end_bound)
+            out_of_range_count = int((~in_range).sum())
+            news = news.loc[in_range].copy()
+            news["Date"] = public_dates.loc[in_range]
         now = datetime.now(timezone.utc).isoformat()
         coverage_complete = True
         for _, article in news.iterrows():
@@ -251,7 +260,8 @@ def capture_events(
                 seen.add(raw_event_id)
                 if headlines_only:
                     new_headlines += 1
-                persist_pending_records()
+                else:
+                    persist_pending_records()
 
             if headlines_only:
                 print(f"Archived headline {ticker}: {title[:90]}")
@@ -294,13 +304,25 @@ def capture_events(
             if new_classifications < max_new:
                 time.sleep(5)  # respect the free-tier request budget
         now = datetime.now(timezone.utc).isoformat()
+        query_window = (
+            f"{date_from}|{date_to}" if historical_backfill
+            else f"live|{now}"
+        )
         coverage_id = hashlib.sha256(
-            f"coverage|{ticker.upper()}|{now}".encode("utf-8")
+            f"coverage|{ticker.upper()}|{query_window}|{fetcher.last_source}".encode("utf-8")
         ).hexdigest()
         coverage_record = {
             "event_id": coverage_id,
             "row_type": "coverage",
-            "coverage_complete": coverage_complete,
+            "coverage_complete": bool(coverage_complete),
+            "coverage_start": date_from or "",
+            "coverage_end": date_to or "",
+            "query_completed_at": now,
+            "result_count": len(news),
+            "out_of_range_count": out_of_range_count,
+            "result_limit_reached": bool(
+                fetcher.last_source == "google_news_rss" and len(news) >= 20
+            ),
             "title": "",
             "publisher": fetcher.last_source,
             "source_url": "",
@@ -324,9 +346,22 @@ def capture_events(
             "model": "",
             "prompt_version": "",
         }
+        if coverage_id in seen:
+            existing = existing[
+                existing["event_id"].astype(str) != coverage_id
+            ] if "event_id" in existing.columns else existing
+            pending_records = [
+                record for record in pending_records
+                if str(record.get("event_id")) != coverage_id
+            ]
+            added_records = [
+                record for record in added_records
+                if str(record.get("event_id")) != coverage_id
+            ]
+        else:
+            seen.add(coverage_id)
         pending_records.append(coverage_record)
         added_records.append(coverage_record)
-        seen.add(coverage_id)
         persist_pending_records()
         print(f"[{ticker}] event/coverage checkpoint saved.")
         if classification_failed:

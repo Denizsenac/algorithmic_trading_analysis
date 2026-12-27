@@ -295,6 +295,14 @@ Then classify a small batch of already archived headlines, without querying the 
 python .\capture_news_events.py --classify-pending --max-new 10 --output news_events.csv
 ```
 
+For a resumable five-year backfill across the six default tickers, query one month at a time:
+
+```powershell
+python -u .\backfill_news_headlines.py --from-date 2021-12-27 --to-date 2026-12-27 --max-queries 366 --pause-seconds 1.5 --output news_events.csv
+```
+
+Completed ticker/month windows are skipped on rerun. Use `--max-queries` to bound one run and continue later with the same command. Each RSS query returns at most 20 results; `result_limit_reached` marks windows where that cap was hit. This is a larger best-effort title archive, not a complete five-year news database. Classify pending titles later in batches with the command above.
+
 The end date is exclusive. A date-range query skips Yahoo Finance and uses a 10-second-bounded RSS request; the default recent-news mode still supports Yahoo with RSS fallback. `--headlines-only` saves pending raw titles without an LLM request. `--classify-pending` processes at most `--max-new` titles and checkpoints each result; failed titles remain retryable. Direct capture still saves each headline before classification. Only successfully classified `row_type=event` rows become model features. Gemini requests use a 30-second timeout by default; override it with `LLM_REQUEST_TIMEOUT_MS`. Google News RSS date searches are best-effort and return at most 20 results per ticker query, so they are not a verified or complete five-year archive. Historical rows store `available_at=public_at` with `availability_basis=historical_publication_time_assumed`; this is an explicit backtest assumption, while `first_seen_at` remains the actual backfill time. Review source timestamps and coverage before using these rows in an ML evaluation.
 
 ## 🗞️ Event Intelligence: First Increment
