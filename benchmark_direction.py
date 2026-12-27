@@ -254,11 +254,20 @@ def walk_forward_direction(
 
 def summarize_direction_predictions(predictions):
     """Report accuracy, balanced accuracy, and each class recall."""
+    if predictions is not None and not predictions.empty and "Market" not in predictions:
+        predictions = predictions.copy()
+        if "Ticker" in predictions:
+            predictions["Market"] = np.where(
+                predictions["Ticker"].astype(str).str.upper().str.endswith(".IS"),
+                "bist", "us",
+            )
+        else:
+            predictions["Market"] = "all"
     if predictions is not None and not predictions.empty and "Feature_Set" not in predictions:
         predictions = predictions.copy()
         predictions["Feature_Set"] = "price_only"
     columns = [
-        "Feature_Set", "Horizon_Sessions", "Model", "Samples", "Tickers", "Accuracy_Pct",
+        "Feature_Set", "Market", "Horizon_Sessions", "Model", "Samples", "Tickers", "Accuracy_Pct",
         "Balanced_Accuracy_Pct", "Up_Recall_Pct", "Down_Recall_Pct",
         "Predicted_Up_Pct", "Actual_Up_Pct", "Median_Ticker_Accuracy_Pct",
         "Mean_Ticker_Balanced_Accuracy_Pct", "Median_Ticker_Balanced_Accuracy_Pct",
@@ -266,8 +275,8 @@ def summarize_direction_predictions(predictions):
     if predictions is None or predictions.empty:
         return pd.DataFrame(columns=columns)
     rows = []
-    for (feature_set, horizon, model), group in predictions.groupby(
-        ["Feature_Set", "Horizon_Sessions", "Model"]
+    for (feature_set, market, horizon, model), group in predictions.groupby(
+        ["Feature_Set", "Market", "Horizon_Sessions", "Model"]
     ):
         actual = group["Actual_Up"].astype(int).to_numpy()
         predicted = group["Predicted_Up"].astype(int).to_numpy()
@@ -284,6 +293,7 @@ def summarize_direction_predictions(predictions):
                 ))
         rows.append({
             "Feature_Set": feature_set,
+            "Market": market,
             "Horizon_Sessions": int(horizon),
             "Model": model,
             "Samples": len(group),
@@ -303,8 +313,8 @@ def summarize_direction_predictions(predictions):
             ),
         })
     return pd.DataFrame(rows, columns=columns).sort_values(
-        ["Horizon_Sessions", "Feature_Set", "Balanced_Accuracy_Pct"],
-        ascending=[True, True, False],
+        ["Horizon_Sessions", "Market", "Feature_Set", "Balanced_Accuracy_Pct"],
+        ascending=[True, True, True, False],
     )
 
 
