@@ -1,13 +1,13 @@
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
 const load = () => { try { return JSON.parse(localStorage.getItem('quantai-assets') || '[]'); } catch { return []; } };
-let assets = load().map(asset => ({ ...asset, market: asset.market || (asset.symbol.endsWith('.IS') ? 'BIST' : 'US'), currency: asset.currency || (asset.symbol.endsWith('.IS') ? 'TRY' : 'USD') })), quotes = {}, editing = null, seenNews = JSON.parse(localStorage.getItem('quantai-seen-news') || '{}'), pollBusy = false;
+let assets = load().map(asset => ({ ...asset, market: asset.market || (asset.symbol.endsWith('.IS') ? 'BIST' : 'US'), currency: asset.currency || (asset.symbol.endsWith('.IS') ? 'TRY' : 'USD'), positionMode: asset.positionMode || (Number(asset.invested) > 0 ? 'manual' : 'shares') })), quotes = {}, editing = null, seenNews = JSON.parse(localStorage.getItem('quantai-seen-news') || '{}'), pollBusy = false;
 const save = () => localStorage.setItem('quantai-assets', JSON.stringify(assets));
 const money = (value, currency = 'USD') => new Intl.NumberFormat('en-US', { style: 'currency', currency, maximumFractionDigits: 2 }).format(Number(value) || 0);
-const pnlValue = asset => asset.pnlMode === 'percent' ? (Number(asset.invested || 0) * Number(asset.pnlInput || 0) / 100) : Number(asset.pnlInput || 0);
+const pnlValue = asset => (asset.pnlDirection === 'loss' ? -1 : 1) * (asset.pnlMode === 'percent' ? (Number(asset.invested || 0) * Number(asset.pnlInput || 0) / 100) : Number(asset.pnlInput || 0));
 function position(asset) {
   const q = quotes[asset.symbol];
-  if (Number(asset.invested) > 0) {
+  if (asset.positionMode === 'manual' && Number(asset.invested) > 0) {
     const cost = Number(asset.invested), pnl = pnlValue(asset);
     return { cost, pnl, value: cost + pnl, percent: cost ? pnl / cost * 100 : 0 };
   }
@@ -85,21 +85,23 @@ async function enableNotify() { if (!('Notification' in window)) { toast('Notifi
 $('#notifyBtn').onclick = enableNotify; $('#settingsNotify').onclick = enableNotify; $('#refreshNews').onclick = () => fetchNews('SPY', '#marketNews');
 function setMarketDefaults() { $('#assetCurrency').value = $('#marketInput').value === 'BIST' ? 'TRY' : 'USD'; }
 $('#marketInput').onchange = setMarketDefaults;
-function clearPositionInputs() { $('#sharesInput').value = ''; $('#costInput').value = ''; $('#investedInput').value = ''; $('#pnlInput').value = ''; $('#pnlMode').value = 'amount'; }
+function updatePositionMode() { const sharesMode = $('#positionMode').value === 'shares'; $('#sharePosition').classList.toggle('hidden', !sharesMode); $('#manualPosition').classList.toggle('hidden', sharesMode); }
+function clearPositionInputs() { $('#positionMode').value = 'shares'; updatePositionMode(); $('#sharesInput').value = ''; $('#costInput').value = ''; $('#investedInput').value = ''; $('#pnlInput').value = ''; $('#pnlMode').value = 'amount'; $('#pnlDirection').value = 'profit'; }
+$('#positionMode').onchange = updatePositionMode;
 function openAdd() {
   editing = null; $('#dialogTitle').textContent = 'Add an asset'; $('#symbolInput').value = ''; $('#marketInput').value = 'US'; setMarketDefaults(); clearPositionInputs(); $('#alertInput').value = ''; $('#removeAsset').classList.add('hidden'); $('#assetDialog').showModal();
 }
 function openEdit(symbol) {
   const asset = assets.find(item => item.symbol === symbol); if (!asset) return;
   editing = symbol; $('#dialogTitle').textContent = symbol; $('#symbolInput').value = asset.symbol; $('#marketInput').value = asset.market || (asset.symbol.endsWith('.IS') ? 'BIST' : 'US'); $('#assetCurrency').value = asset.currency || (asset.market === 'BIST' ? 'TRY' : 'USD');
-  $('#sharesInput').value = asset.shares || ''; $('#costInput').value = asset.cost || ''; $('#investedInput').value = asset.invested || ''; $('#pnlMode').value = asset.pnlMode || 'amount'; $('#pnlInput').value = asset.pnlInput ?? ''; $('#alertInput').value = asset.alert || ''; $('#removeAsset').classList.remove('hidden'); $('#assetDialog').showModal();
+  $('#positionMode').value = asset.positionMode || (Number(asset.invested) > 0 ? 'manual' : 'shares'); updatePositionMode(); $('#sharesInput').value = asset.shares || ''; $('#costInput').value = asset.cost || ''; $('#investedInput').value = asset.invested || ''; $('#pnlMode').value = asset.pnlMode || 'amount'; $('#pnlDirection').value = asset.pnlDirection || (Number(asset.pnlInput) < 0 ? 'loss' : 'profit'); $('#pnlInput').value = Math.abs(Number(asset.pnlInput || 0)); $('#alertInput').value = asset.alert || ''; $('#removeAsset').classList.remove('hidden'); $('#assetDialog').showModal();
 }
 $('#addOpen').onclick = $('#emptyAdd').onclick = openAdd;
 $('#assetForm').onsubmit = event => {
   event.preventDefault(); let ticker = $('#symbolInput').value.trim().toUpperCase().replace(/\s/g, ''); const market = $('#marketInput').value;
   ticker = ticker.replace(/\.IS$/, ''); if (!/^[A-Z0-9.^_-]{1,15}$/.test(ticker)) { toast('Enter a valid ticker symbol'); return; }
   const symbol = market === 'BIST' ? `${ticker}.IS` : ticker, old = assets.find(asset => asset.symbol === editing), invested = Number($('#investedInput').value) || 0;
-  const asset = { symbol, market, currency: $('#assetCurrency').value, shares: Number($('#sharesInput').value) || 0, cost: Number($('#costInput').value) || 0, invested, pnlMode: $('#pnlMode').value, pnlInput: Number($('#pnlInput').value) || 0, alert: Number($('#alertInput').value) || 0, name: old?.name || '' };
+  const positionMode = $('#positionMode').value, asset = { symbol, market, currency: $('#assetCurrency').value, positionMode, shares: positionMode === 'shares' ? Number($('#sharesInput').value) || 0 : 0, cost: positionMode === 'shares' ? Number($('#costInput').value) || 0 : 0, invested: positionMode === 'manual' ? invested : 0, pnlMode: $('#pnlMode').value, pnlDirection: $('#pnlDirection').value, pnlInput: Number($('#pnlInput').value) || 0, alert: Number($('#alertInput').value) || 0, name: old?.name || '' };
   if (editing && editing !== symbol) assets = assets.filter(item => item.symbol !== editing);
   const index = assets.findIndex(item => item.symbol === symbol); if (index >= 0) assets[index] = asset; else assets.push(asset);
   save(); $('#assetDialog').close(); render(); refresh(); fetchNews(symbol, ''); toast(`${symbol} saved to your list`);
