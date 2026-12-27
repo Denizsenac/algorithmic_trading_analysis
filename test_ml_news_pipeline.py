@@ -3,12 +3,16 @@
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
 
 import capture_news_events
+import llm_event_analyzer
+from news_fetcher import NewsFetcher
 from news_event_features import attach_event_features
 from predictor import PricePredictor
 
@@ -17,13 +21,20 @@ class FakeNewsFetcher:
     articles = pd.DataFrame()
     status = "ok"
     source = "test-feed"
+    fetch_calls = []
+    historical_calls = []
 
     def __init__(self, ticker):
         self.ticker = ticker
+        self.fetch_calls.append(ticker)
         self.last_fetch_status = self.status
         self.last_source = self.source
 
     def fetch_news(self):
+        return self.articles.copy()
+
+    def fetch_google_news_rss(self, date_from=None, date_to=None):
+        self.historical_calls.append((self.ticker, date_from, date_to))
         return self.articles.copy()
 
 
@@ -152,6 +163,17 @@ class TestEventFeatures(unittest.TestCase):
         featured = attach_event_features(self.prices, events, "AAPL", "us")
         self.assertEqual(featured.filter(like="Event_").to_numpy().sum(), 0)
 
+    def test_unclassified_headline_rows_do_not_become_event_features(self):
+        events = pd.DataFrame([{
+            "row_type": "headline", "event_group_id": "raw-headline",
+            "available_at": "2024-01-02T12:00:00Z", "event_detected": True,
+            "impact_scope": "issuer", "query_ticker": "AAPL",
+            "event_type": "earnings warning", "severity": 5,
+            "classification_confidence": 1, "direction": "negative",
+        }])
+        featured = attach_event_features(self.prices, events, "AAPL", "us")
+        self.assertEqual(featured.filter(like="Event_").to_numpy().sum(), 0)
+
     def test_issuer_event_does_not_leak_to_unaffected_ticker(self):
         events = pd.DataFrame([{
             "row_type": "event", "available_at": "2026-01-05T12:00:00Z",
@@ -204,6 +226,7 @@ class TestNewsCapture(unittest.TestCase):
 
     def test_capture_writes_timestamps_and_coverage(self):
         FakeNewsFetcher.articles = self._articles("Headline A")
+        FakeNewsFetcher.fetch_calls = []
         with tempfile.TemporaryDirectory(dir=os.getcwd()) as temp_dir:
             output = os.path.join(temp_dir, "events.csv")
             with patch.object(capture_news_events, "NewsFetcher", FakeNewsFetcher), \
@@ -213,13 +236,16 @@ class TestNewsCapture(unittest.TestCase):
             saved = pd.read_csv(output)
         event = saved.loc[saved.row_type == "event"].iloc[0]
         coverage = saved.loc[saved.row_type == "coverage"].iloc[0]
+        headline = saved.loc[saved.row_type == "headline"].iloc[0]
         self.assertTrue(pd.notna(pd.to_datetime(event.available_at, utc=True)))
         self.assertGreaterEqual(
             pd.to_datetime(event.available_at, utc=True),
             pd.to_datetime(event.first_seen_at, utc=True),
         )
         self.assertTrue(bool(coverage.coverage_complete))
-        self.assertEqual(len(records), 2)
+        self.assertEqual(event.availability_basis, "observed_live_after_analysis")
+        self.assertEqual(headline.classification_status, "classified")
+        self.assertEqual(len(records), 3)
 
     def test_gemini_error_keeps_partial_archive_and_incomplete_coverage(self):
         FakeNewsFetcher.articles = self._articles("Headline A", "Headline B")
@@ -236,17 +262,73 @@ class TestNewsCapture(unittest.TestCase):
             saved = pd.read_csv(output)
         self.assertEqual((saved.row_type == "event").sum(), 1)
         coverage = saved.loc[saved.row_type == "coverage"].iloc[0]
+        failed_headline = saved.loc[
+            (saved.row_type == "headline")
+            & (saved.classification_status == "failed")
+        ].iloc[0]
         self.assertFalse(bool(coverage.coverage_complete))
+        self.assertEqual(failed_headline.title, "Headline B")
 
     def test_max_new_caps_api_calls(self):
         FakeNewsFetcher.articles = self._articles("Headline A", "Headline B", "Headline C")
+        FakeNewsFetcher.fetch_calls = []
         with tempfile.TemporaryDirectory(dir=os.getcwd()) as temp_dir:
             output = os.path.join(temp_dir, "events.csv")
             with patch.object(capture_news_events, "NewsFetcher", FakeNewsFetcher), \
                  patch.object(capture_news_events, "analyze_news_event", side_effect=self._analysis) as analyze, \
                  patch.object(capture_news_events.time, "sleep"):
-                capture_news_events.capture_events(["AAPL"], 1, output)
+                capture_news_events.capture_events(["AAPL", "NVDA"], 1, output)
             self.assertEqual(analyze.call_count, 1)
+            self.assertEqual(FakeNewsFetcher.fetch_calls, ["AAPL"])
+
+    def test_historical_rss_uses_publication_time_as_explicit_assumption(self):
+        FakeNewsFetcher.articles = self._articles("Historical headline")
+        FakeNewsFetcher.historical_calls = []
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as temp_dir:
+            output = os.path.join(temp_dir, "events.csv")
+            with patch.object(capture_news_events, "NewsFetcher", FakeNewsFetcher), \
+                 patch.object(capture_news_events, "analyze_news_event", self._analysis), \
+                 patch.object(capture_news_events.time, "sleep"):
+                capture_news_events.capture_events(
+                    ["AAPL"], 1, output,
+                    date_from="2026-01-01", date_to="2026-02-01",
+                )
+            saved = pd.read_csv(output)
+        event = saved.loc[saved.row_type == "event"].iloc[0]
+        self.assertEqual(
+            FakeNewsFetcher.historical_calls,
+            [("AAPL", "2026-01-01", "2026-02-01")],
+        )
+        self.assertEqual(
+            pd.to_datetime(event.available_at, utc=True),
+            pd.to_datetime(event.public_at, utc=True),
+        )
+        self.assertEqual(
+            event.availability_basis, "historical_publication_time_assumed"
+        )
+
+    def test_completed_ticker_is_checkpointed_if_next_fetch_raises(self):
+        FakeNewsFetcher.articles = self._articles("Headline A")
+
+        class FailsOnSecondTicker(FakeNewsFetcher):
+            def fetch_news(self):
+                if self.ticker == "NVDA":
+                    raise RuntimeError("feed fetch failed")
+                return self.articles.copy()
+
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as temp_dir:
+            output = os.path.join(temp_dir, "events.csv")
+            with patch.object(capture_news_events, "NewsFetcher", FailsOnSecondTicker), \
+                 patch.object(capture_news_events, "analyze_news_event", self._analysis), \
+                 patch.object(capture_news_events.time, "sleep"):
+                with self.assertRaisesRegex(RuntimeError, "feed fetch failed"):
+                    capture_news_events.capture_events(["AAPL", "NVDA"], 5, output)
+            saved = pd.read_csv(output)
+        self.assertEqual((saved.row_type == "event").sum(), 1)
+        self.assertEqual(
+            set(saved.loc[saved.row_type == "coverage", "query_ticker"]),
+            {"AAPL"},
+        )
 
     def test_all_news_sources_unavailable_returns_clear_failure(self):
         class UnavailableFetcher(FakeNewsFetcher):
@@ -258,6 +340,73 @@ class TestNewsCapture(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Hiçbir haber kaynağına erişilemedi"):
                     capture_news_events.capture_events(["AAPL"], 1, output)
             self.assertFalse(os.path.exists(output))
+
+
+class TestGoogleNewsRss(unittest.TestCase):
+    def test_historical_query_uses_date_filters_and_bounded_request(self):
+        class Response:
+            content = (
+                b"<rss><channel><item><title>Headline</title>"
+                b"<link>https://example.test/story</link>"
+                b"<pubDate>Wed, 15 Jan 2025 09:00:00 GMT</pubDate>"
+                b"<source>Example</source></item></channel></rss>"
+            )
+
+            @staticmethod
+            def raise_for_status():
+                return None
+
+        with patch("news_fetcher.ensure_ssl_certs"), \
+             patch("news_fetcher.requests.get", return_value=Response()) as get:
+            fetcher = NewsFetcher("AAPL")
+            articles = fetcher.fetch_google_news_rss(
+                "2025-01-01", "2025-02-01"
+            )
+
+        params = get.call_args.kwargs["params"]
+        self.assertIn("after:2025-01-01", params["q"])
+        self.assertIn("before:2025-02-01", params["q"])
+        self.assertEqual(get.call_args.kwargs["timeout"], 10)
+        self.assertEqual(len(articles), 1)
+        self.assertEqual(fetcher.last_fetch_status, "ok")
+
+    def test_empty_successful_feed_is_recorded_as_covered(self):
+        class Response:
+            content = b"<rss><channel></channel></rss>"
+
+            @staticmethod
+            def raise_for_status():
+                return None
+
+        with patch("news_fetcher.ensure_ssl_certs"), \
+             patch("news_fetcher.requests.get", return_value=Response()):
+            fetcher = NewsFetcher("AAPL")
+            articles = fetcher.fetch_google_news_rss()
+
+        self.assertTrue(articles.empty)
+        self.assertEqual(fetcher.last_fetch_status, "ok")
+        self.assertEqual(fetcher.last_source, "google_news_rss")
+
+
+class TestLlmRequestTimeout(unittest.TestCase):
+    def test_gemini_client_uses_configured_timeout(self):
+        client = Mock()
+        client.interactions.create.return_value = SimpleNamespace(
+            output_text=json.dumps({
+                "category": "other",
+                "direction": "unclear",
+                "impact_scope": "unclear",
+                "event_type": "other",
+            })
+        )
+        with patch.dict(os.environ, {
+            "GEMINI_API_KEY": "test-key",
+            "LLM_REQUEST_TIMEOUT_MS": "12345",
+        }), patch.object(llm_event_analyzer.genai, "Client", return_value=client) as create_client:
+            llm_event_analyzer.analyze_news_event("A company published a headline.")
+
+        http_options = create_client.call_args.kwargs["http_options"]
+        self.assertEqual(http_options.timeout, 12345)
 
 
 if __name__ == "__main__":

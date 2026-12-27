@@ -87,13 +87,12 @@ def attach_event_features(price_data, events, ticker, market, sector=None):
     if events is not None and not events.empty:
         if "event_group_id" in events.columns:
             events = events.copy()
-            normal_events = events[
-                events.get("row_type", pd.Series("event", index=events.index))
-                .astype(str).str.lower() != "coverage"
-            ].copy()
+            row_types = events.get(
+                "row_type", pd.Series("event", index=events.index)
+            ).astype(str).str.lower()
+            normal_events = events[row_types == "event"].copy()
             coverage_rows = events[
-                events.get("row_type", pd.Series("event", index=events.index))
-                .astype(str).str.lower() == "coverage"
+                row_types == "coverage"
             ]
             normal_events["_dedupe_id"] = normal_events["event_group_id"].fillna(
                 normal_events.get("event_id", pd.Series("", index=normal_events.index))

@@ -105,7 +105,13 @@ News text:
 {text.strip()}
 </news>"""
 
-    client = genai.Client(api_key=api_key)
+    timeout_ms = int(os.getenv("LLM_REQUEST_TIMEOUT_MS", "30000"))
+    if timeout_ms < 1:
+        raise ValueError("LLM_REQUEST_TIMEOUT_MS en az 1 olmalıdır")
+    client = genai.Client(
+        api_key=api_key,
+        http_options=genai.types.HttpOptions(timeout=timeout_ms),
+    )
     response = client.interactions.create(
         model=model,
         input=prompt,

@@ -71,29 +71,42 @@ class NewsFetcher:
             columns=NEWS_COLUMNS,
         )
 
-    def _fetch_google_news_rss(self):
-        """Yahoo Finance çöktüğünde veya haber bulamadığında Google News RSS akışından
-
-        haber çeken güvenilir yedek (fallback) fonksiyon.
-        """
-        # Arama terimi: THYAO.IS ise 'THYAO hisse', AAPL ise 'AAPL stock'
+    def _fetch_google_news_rss(self, date_from=None, date_to=None):
+        """Fetch a bounded Google News RSS search, optionally with date filters."""
+        # Arama terimi: THYAO.IS ise 'THYAO hisse', AAPL ise 'AAPL stock'.
+        # Optional date operators make this a best-effort historical query;
+        # Google News RSS is not a complete or guaranteed archive.
         clean_symbol = self.ticker_symbol.replace(".IS", "")
         if self.is_turkish:
-            query = f"{clean_symbol} hisse"
+            query_parts = [clean_symbol, "hisse"]
             hl = 'tr'
             gl = 'TR'
             ceid = 'TR:tr'
         else:
-            query = f"{clean_symbol} stock"
+            query_parts = [clean_symbol, "stock"]
             hl = 'en-US'
             gl = 'US'
             ceid = 'US:en'
 
-        url = f"https://news.google.com/rss/search?q={query}&hl={hl}&gl={gl}&ceid={ceid}"
+        if date_from:
+            query_parts.append(f"after:{date_from}")
+        if date_to:
+            query_parts.append(f"before:{date_to}")
+        url = "https://news.google.com/rss/search"
         headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
 
         try:
-            resp = requests.get(url, headers=headers, timeout=10)
+            resp = requests.get(
+                url,
+                params={
+                    "q": " ".join(query_parts),
+                    "hl": hl,
+                    "gl": gl,
+                    "ceid": ceid,
+                },
+                headers=headers,
+                timeout=10,
+            )
             resp.raise_for_status()
             root = ET.fromstring(resp.content)
             items = []
@@ -111,9 +124,14 @@ class NewsFetcher:
                     continue
 
                 try:
-                    dt = parsedate_to_datetime(pub_elem.text) if pub_elem is not None else pd.Timestamp.now(tz="UTC")
+                    dt = (
+                        parsedate_to_datetime(pub_elem.text)
+                        if pub_elem is not None and pub_elem.text else pd.NaT
+                    )
                 except Exception:
-                    dt = pd.Timestamp.now(tz="UTC")
+                    dt = pd.NaT
+                if pd.isna(dt):
+                    continue
 
                 items.append({
                     "Title": title,
@@ -122,17 +140,23 @@ class NewsFetcher:
                     "Link": link
                 })
 
-            if items:
-                print(f"[{self.ticker_symbol}] Google News RSS yedek kaynağından {len(items)} güncel haber çekildi.\n")
-                self.last_fetch_status = "ok"
-                self.last_source = "google_news_rss"
-                return pd.DataFrame(items, columns=NEWS_COLUMNS)
+            print(
+                f"[{self.ticker_symbol}] Google News RSS kaynak sorgusu tamamlandı; "
+                f"{len(items)} haber bulundu.\n"
+            )
+            self.last_fetch_status = "ok"
+            self.last_source = "google_news_rss"
+            return pd.DataFrame(items, columns=NEWS_COLUMNS)
         except Exception as e:
             print(f"Uyarı: Google News RSS yedek kaynağı da yanıt vermedi ({e}).")
 
         self.last_fetch_status = "unavailable"
         self.last_source = "unknown"
         return pd.DataFrame(columns=NEWS_COLUMNS)
+
+    def fetch_google_news_rss(self, date_from=None, date_to=None):
+        """Fetch bounded Google RSS results, optionally for one date range."""
+        return self._fetch_google_news_rss(date_from=date_from, date_to=date_to)
 
     def fetch_news(self):
         print(f"[{self.ticker_symbol}] haberler çekiliyor...\n")
