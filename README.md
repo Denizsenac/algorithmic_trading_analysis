@@ -283,13 +283,19 @@ The code-only regression suite (no market download/API quota) can be run with:
 python -m unittest discover -v
 ```
 
-For a small historical-news probe, the capture script can query Google News RSS with an explicit date range:
+Historical news capture now has two phases. First archive raw headlines without using Gemini:
 
 ```powershell
-python .\capture_news_events.py --tickers AAPL --from-date 2025-01-01 --to-date 2025-02-01 --max-new 1 --output news_events.csv
+python .\capture_news_events.py --tickers AAPL NVDA --from-date 2025-01-01 --to-date 2025-02-01 --headlines-only --max-headlines 100 --output news_events.csv
 ```
 
-The end date is exclusive. A date-range query skips Yahoo Finance and uses a 10-second-bounded RSS request; the default recent-news mode still supports Yahoo with RSS fallback. `--max-new` now stops further ticker queries once its Gemini classification limit is reached, and completed ticker records are checkpointed immediately. Each headline is saved as `row_type=headline` before classification, so an LLM timeout does not discard the title; only successfully classified `row_type=event` rows become model features. Re-running the same ticker/date query retries failed headlines without duplicating them. Gemini requests use a 30-second timeout by default; override it with `LLM_REQUEST_TIMEOUT_MS`. Google News RSS date searches are best-effort and return at most 20 results per ticker query, so they are not a verified or complete five-year archive. Historical rows store `available_at=public_at` with `availability_basis=historical_publication_time_assumed`; this is an explicit backtest assumption, while `first_seen_at` remains the actual backfill time. Review source timestamps and coverage before using these rows in an ML evaluation.
+Then classify a small batch of already archived headlines, without querying the news feed again:
+
+```powershell
+python .\capture_news_events.py --classify-pending --max-new 10 --output news_events.csv
+```
+
+The end date is exclusive. A date-range query skips Yahoo Finance and uses a 10-second-bounded RSS request; the default recent-news mode still supports Yahoo with RSS fallback. `--headlines-only` saves pending raw titles without an LLM request. `--classify-pending` processes at most `--max-new` titles and checkpoints each result; failed titles remain retryable. Direct capture still saves each headline before classification. Only successfully classified `row_type=event` rows become model features. Gemini requests use a 30-second timeout by default; override it with `LLM_REQUEST_TIMEOUT_MS`. Google News RSS date searches are best-effort and return at most 20 results per ticker query, so they are not a verified or complete five-year archive. Historical rows store `available_at=public_at` with `availability_basis=historical_publication_time_assumed`; this is an explicit backtest assumption, while `first_seen_at` remains the actual backfill time. Review source timestamps and coverage before using these rows in an ML evaluation.
 
 ## 🗞️ Event Intelligence: First Increment
 

@@ -247,6 +247,61 @@ class TestNewsCapture(unittest.TestCase):
         self.assertEqual(headline.classification_status, "classified")
         self.assertEqual(len(records), 3)
 
+    def test_headlines_only_archives_without_calling_gemini(self):
+        FakeNewsFetcher.articles = self._articles("Headline A", "Headline B")
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as temp_dir:
+            output = os.path.join(temp_dir, "events.csv")
+            with patch.object(capture_news_events, "NewsFetcher", FakeNewsFetcher), \
+                 patch.object(capture_news_events, "analyze_news_event") as analyze:
+                capture_news_events.capture_events(
+                    ["AAPL"], 1, output,
+                    date_from="2026-01-01", date_to="2026-02-01",
+                    headlines_only=True, max_headlines=10,
+                )
+            saved = pd.read_csv(output)
+
+        self.assertEqual(analyze.call_count, 0)
+        self.assertEqual((saved.row_type == "headline").sum(), 2)
+        self.assertEqual((saved.row_type == "event").sum(), 0)
+        self.assertTrue((
+            saved.loc[saved.row_type == "headline", "classification_status"] == "pending"
+        ).all())
+
+    def test_pending_headlines_can_be_classified_without_refetching(self):
+        FakeNewsFetcher.articles = self._articles("Headline A", "Headline B")
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as temp_dir:
+            output = os.path.join(temp_dir, "events.csv")
+            with patch.object(capture_news_events, "NewsFetcher", FakeNewsFetcher), \
+                 patch.object(
+                     capture_news_events, "analyze_news_event",
+                     return_value=self._analysis("Headline A"),
+                 ) as analyze, \
+                 patch.object(capture_news_events.time, "sleep"):
+                capture_news_events.capture_events(
+                    ["AAPL"], 1, output,
+                    date_from="2026-01-01", date_to="2026-02-01",
+                    headlines_only=True, max_headlines=10,
+                )
+                analyze.assert_not_called()
+                count = capture_news_events.classify_pending_headlines(
+                    output, max_new=1
+                )
+            saved = pd.read_csv(output)
+
+        self.assertEqual(count, 1)
+        self.assertEqual((saved.row_type == "event").sum(), 1)
+        self.assertEqual((saved.row_type == "headline").sum(), 2)
+        self.assertEqual(
+            (saved.loc[saved.row_type == "headline", "classification_status"] == "classified").sum(),
+            1,
+        )
+        event = saved.loc[saved.row_type == "event"].iloc[0]
+        self.assertEqual(event.availability_basis, "historical_publication_time_assumed")
+        self.assertEqual(
+            pd.to_datetime(event.available_at, utc=True),
+            pd.to_datetime(event.public_at, utc=True),
+        )
+
     def test_gemini_error_keeps_partial_archive_and_incomplete_coverage(self):
         FakeNewsFetcher.articles = self._articles("Headline A", "Headline B")
         def fail_second(title):
