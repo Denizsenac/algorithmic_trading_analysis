@@ -1,11 +1,12 @@
 """Five-year walk-forward benchmark for up/down direction forecasts.
 
-This is an experimental price-only classification benchmark. It compares
-learned classifiers with both always-up and training-fold majority baselines.
+This is an experimental classification benchmark. It compares price-only
+forecasts with optional news-feature forecasts and simple direction baselines.
 """
 
 import argparse
 import asyncio
+import json
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +19,7 @@ from sklearn.preprocessing import StandardScaler
 
 from benchmark_models import DEFAULT_TICKERS, add_market_returns, fetch_prices
 from data_processor import DataProcessor
+from news_event_features import attach_event_features
 from predictor import PricePredictor
 
 try:
@@ -39,6 +41,14 @@ def parse_args():
     parser.add_argument("--summary-output", default="direction_benchmark_5y_summary.csv")
     parser.add_argument("--predictions-output", default="direction_benchmark_5y_oof.csv")
     parser.add_argument("--price-cache-dir", default="price_cache")
+    parser.add_argument(
+        "--news-events-csv", default=None,
+        help="Haber/event arşivi; aynı haber kapsamındaki tarihlerde fiyat-only ve event modellerini eşler",
+    )
+    parser.add_argument(
+        "--sector-map-json", default=None,
+        help="Sektör kapsamlı haberleri hisseye bağlamak için ticker-to-sector JSON dosyası",
+    )
     parser.add_argument(
         "--refresh-prices", action="store_true",
         help="Fiyat önbelleğini atla ve Yahoo Finance'ten verileri yenile",
@@ -125,7 +135,10 @@ def select_past_probability_threshold(history, window=252, min_samples=120):
     return float(min(best, key=lambda threshold: abs(threshold - 0.5)))
 
 
-def walk_forward_direction(data, ticker, horizon, initial_train_sessions=252):
+def walk_forward_direction(
+    data, ticker, horizon, initial_train_sessions=252, extra_features=None,
+    sample_mask_column=None, feature_set="price_only",
+):
     """Refit at each forecast origin and predict only the next direction.
 
     The first `initial_train_sessions` are reserved for initial training. Every
@@ -135,12 +148,24 @@ def walk_forward_direction(data, ticker, horizon, initial_train_sessions=252):
     """
     predictor = PricePredictor(data, model_type="ridge", horizon=horizon)
     predictor._prepare_features()
-    # Keep this first classifier experiment strictly price/market based.
-    features = [feature for feature in predictor.features if feature != "Sentiment_Score"]
+    # Base features stay fixed; event features are included only in the paired
+    # ablation arm. This keeps the historical price-only result comparable.
+    base_features = [
+        feature for feature in predictor.features
+        if feature != "Sentiment_Score" and not feature.startswith("Event_")
+    ]
+    features = base_features + [
+        feature for feature in (extra_features or [])
+        if feature in predictor.df.columns and feature not in base_features
+    ]
     predictor.df["Target_Up"] = (predictor.df["Target_Next_Return"] > 0).astype(float)
     clean = predictor.df.replace([np.inf, -np.inf], np.nan).dropna(
         subset=features + ["Target_Next_Return", "Target_Next_Date"]
     ).copy()
+    if sample_mask_column:
+        if sample_mask_column not in clean.columns:
+            return []
+        clean = clean[clean[sample_mask_column].fillna(0).astype(float) > 0].copy()
     clean["Target_Up"] = (clean["Target_Next_Return"] > 0).astype(int)
     n = len(clean)
     if n < 50:
@@ -198,6 +223,7 @@ def walk_forward_direction(data, ticker, horizon, initial_train_sessions=252):
             for row_index, (_, row) in enumerate(test.iterrows()):
                 records.append({
                     "Ticker": ticker,
+                    "Feature_Set": feature_set,
                     "Horizon_Sessions": horizon,
                     "Fold": fold,
                     "Model": model_name,
@@ -228,8 +254,11 @@ def walk_forward_direction(data, ticker, horizon, initial_train_sessions=252):
 
 def summarize_direction_predictions(predictions):
     """Report accuracy, balanced accuracy, and each class recall."""
+    if predictions is not None and not predictions.empty and "Feature_Set" not in predictions:
+        predictions = predictions.copy()
+        predictions["Feature_Set"] = "price_only"
     columns = [
-        "Horizon_Sessions", "Model", "Samples", "Tickers", "Accuracy_Pct",
+        "Feature_Set", "Horizon_Sessions", "Model", "Samples", "Tickers", "Accuracy_Pct",
         "Balanced_Accuracy_Pct", "Up_Recall_Pct", "Down_Recall_Pct",
         "Predicted_Up_Pct", "Actual_Up_Pct", "Median_Ticker_Accuracy_Pct",
         "Mean_Ticker_Balanced_Accuracy_Pct", "Median_Ticker_Balanced_Accuracy_Pct",
@@ -237,7 +266,9 @@ def summarize_direction_predictions(predictions):
     if predictions is None or predictions.empty:
         return pd.DataFrame(columns=columns)
     rows = []
-    for (horizon, model), group in predictions.groupby(["Horizon_Sessions", "Model"]):
+    for (feature_set, horizon, model), group in predictions.groupby(
+        ["Feature_Set", "Horizon_Sessions", "Model"]
+    ):
         actual = group["Actual_Up"].astype(int).to_numpy()
         predicted = group["Predicted_Up"].astype(int).to_numpy()
         scored = group.assign(
@@ -252,6 +283,7 @@ def summarize_direction_predictions(predictions):
                     ticker_actual, ticker_rows["Predicted_Up"].astype(int).to_numpy()
                 ))
         rows.append({
+            "Feature_Set": feature_set,
             "Horizon_Sessions": int(horizon),
             "Model": model,
             "Samples": len(group),
@@ -271,13 +303,15 @@ def summarize_direction_predictions(predictions):
             ),
         })
     return pd.DataFrame(rows, columns=columns).sort_values(
-        ["Horizon_Sessions", "Balanced_Accuracy_Pct"], ascending=[True, False]
+        ["Horizon_Sessions", "Feature_Set", "Balanced_Accuracy_Pct"],
+        ascending=[True, True, False],
     )
 
 
 async def run_benchmark(
     tickers, horizons, initial_train_sessions=252,
-    price_cache_dir="price_cache", refresh_prices=False,
+    price_cache_dir="price_cache", refresh_prices=False, events=None,
+    sector_map=None,
 ):
     get_prices = lambda ticker: fetch_prices_cached(
         ticker, cache_dir=price_cache_dir, refresh=refresh_prices
@@ -306,19 +340,52 @@ async def run_benchmark(
         data = processor.calculate_indicators(processor.merge_data())
         reference = bist_index if ticker.endswith(".IS") else us_market
         data = add_market_returns(data, reference)
+        market = "bist" if ticker.endswith(".IS") else "us"
+        if events is not None and not events.empty:
+            data = attach_event_features(
+                data, events, ticker, market,
+                sector=(sector_map or {}).get(ticker),
+            )
+            sample_mask = "News_Feed_Available"
+            event_features = [
+                column for column in data.columns if column.startswith("Event_")
+            ]
+            if not data[sample_mask].fillna(0).gt(0).any():
+                print(f"[{ticker}] Eşleştirilmiş haber kapsamı yok; atlandı.")
+                continue
+            feature_sets = [
+                ("price_only", []), ("price_plus_events", event_features)
+            ]
+        else:
+            sample_mask = None
+            feature_sets = [("price_only", [])]
         for horizon in horizons:
             print(f"[{ticker}] {horizon} seans yön testi hazırlanıyor.")
-            rows.extend(walk_forward_direction(
-                data, ticker, horizon, initial_train_sessions=initial_train_sessions
-            ))
+            for feature_set, extra_features in feature_sets:
+                rows.extend(walk_forward_direction(
+                    data, ticker, horizon,
+                    initial_train_sessions=initial_train_sessions,
+                    extra_features=extra_features,
+                    sample_mask_column=sample_mask,
+                    feature_set=feature_set,
+                ))
     return pd.DataFrame(rows)
 
 
 def main():
     args = parse_args()
+    events = (
+        pd.read_csv(args.news_events_csv)
+        if args.news_events_csv else None
+    )
+    sector_map = None
+    if args.sector_map_json:
+        with open(args.sector_map_json, "r", encoding="utf-8") as file:
+            sector_map = json.load(file)
     predictions = asyncio.run(run_benchmark(
         [ticker.upper() for ticker in args.tickers], args.horizons,
         args.initial_train_sessions, args.price_cache_dir, args.refresh_prices,
+        events, sector_map,
     ))
     if predictions.empty:
         raise SystemExit(

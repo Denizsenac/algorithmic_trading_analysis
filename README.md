@@ -241,7 +241,15 @@ The first run downloads five years of OHLCV data into the ignored `price_cache/`
 
 The first 252 sessions are the initial training window by default. After that, the model is refit at each forecast origin with all labels available up to that date and predicts only the next direction. For five-session forecasts, origins are spaced five trading sessions apart to avoid overlapping outcomes. The summary reports accuracy, balanced accuracy, up/down recall, and the share of up predictions. Balanced accuracy is the key direction metric when a model overpredicts one class.
 
-The benchmark also reports `xgboost_adaptive_threshold` next to `xgboost_classifier`. The standard classifier uses a fixed 0.50 probability threshold. The adaptive version chooses among thresholds from 0.35 to 0.65 using up to the last 252 **earlier out-of-fold XGBoost predictions**, optimizing balanced accuracy; it waits for at least 120 prior predictions and otherwise uses 0.50. Because it only learns its threshold from forecasts whose outcomes were already observed, it does not tune on the current or future test outcome. This is a threshold experiment, not proof the underlying model is more predictive: compare balanced accuracy and both class recalls against the fixed-threshold model and baselines. The prediction CSV includes `Probability_Up` and `Decision_Threshold` so the decision can be inspected. This experiment needs live 5-year price data and does not include historical news, which is not currently archived.
+The benchmark also reports `xgboost_adaptive_threshold` next to `xgboost_classifier`. The standard classifier uses a fixed 0.50 probability threshold. The adaptive version chooses among thresholds from 0.35 to 0.65 using up to the last 252 **earlier out-of-fold XGBoost predictions**, optimizing balanced accuracy; it waits for at least 120 prior predictions and otherwise uses 0.50. Because it only learns its threshold from forecasts whose outcomes were already observed, it does not tune on the current or future test outcome. This is a threshold experiment, not proof the underlying model is more predictive: compare balanced accuracy and both class recalls against the fixed-threshold model and baselines. The prediction CSV includes `Probability_Up` and `Decision_Threshold` so the decision can be inspected.
+
+To evaluate whether classified news events add direction information, pass the local event archive. The script restricts both arms to the same ticker dates where a feed query or an observed headline provides coverage, then compares `price_only` against `price_plus_events` on identical forecast dates:
+
+```powershell
+python .\benchmark_direction.py --tickers THYAO.IS ASELS.IS GARAN.IS AAPL NVDA TSLA --horizons 1 5 --news-events-csv news_events.csv --summary-output direction_news_summary.csv --predictions-output direction_news_oof.csv
+```
+
+The summary's `Feature_Set` column identifies the paired arms. Capped RSS months mark only dates with an observed headline; successful uncapped query windows mark the requested dates. RSS coverage is best-effort, so this is an archive-conditional comparison, not evidence that every historical news item was found. Historical classifications also assume the publication timestamp was when the event interpretation was available; inspect `availability_basis` before treating it as a realistic live simulation. For sector events, optionally pass `--sector-map-json` with a JSON object mapping tickers to the sector names used by Gemini. Keep the ordinary price-only benchmark as the baseline.
 
 For a stricter test of transfer to new stocks, run the pooled unseen-ticker benchmark:
 
@@ -289,11 +297,15 @@ Historical news capture now has two phases. First archive raw headlines without 
 python .\capture_news_events.py --tickers AAPL NVDA --from-date 2025-01-01 --to-date 2025-02-01 --headlines-only --max-headlines 100 --output news_events.csv
 ```
 
-Then classify a small batch of already archived headlines, without querying the news feed again:
+Then classify already archived headlines, without querying the news feed again. The tool sends multiple headlines per Gemini request and checkpoints each successful batch:
 
 ```powershell
-python .\capture_news_events.py --classify-pending --max-new 10 --output news_events.csv
+python .\capture_news_events.py --classify-pending --max-new 5000 --batch-size 50 --pause-seconds 0 --output news_events.csv
 ```
+
+`--max-new` is the number of headlines to classify, `--batch-size` is the maximum headlines in one Gemini request, and `--pause-seconds` spaces requests when needed. If a request fails, that batch is marked retryable and later headlines remain pending; rerun the same command to resume.
+
+If Gemini client startup fails with a Windows `SSLKEYLOGFILE` permission error, remove that variable only from the current PowerShell session before running the command: `Remove-Item Env:SSLKEYLOGFILE`. The API key remains loaded from `.env`.
 
 For a resumable five-year backfill across the six default tickers, query one month at a time:
 
@@ -303,7 +315,7 @@ python -u .\backfill_news_headlines.py --from-date 2021-12-27 --to-date 2026-12-
 
 Completed ticker/month windows are skipped on rerun. Use `--max-queries` to bound one run and continue later with the same command. Each RSS query returns at most 20 results; `result_limit_reached` marks windows where that cap was hit. This is a larger best-effort title archive, not a complete five-year news database. Classify pending titles later in batches with the command above.
 
-The end date is exclusive. A date-range query skips Yahoo Finance and uses a 10-second-bounded RSS request; the default recent-news mode still supports Yahoo with RSS fallback. `--headlines-only` saves pending raw titles without an LLM request. `--classify-pending` processes at most `--max-new` titles and checkpoints each result; failed titles remain retryable. Direct capture still saves each headline before classification. Only successfully classified `row_type=event` rows become model features. Gemini requests use a 30-second timeout by default; override it with `LLM_REQUEST_TIMEOUT_MS`. Google News RSS date searches are best-effort and return at most 20 results per ticker query, so they are not a verified or complete five-year archive. Historical rows store `available_at=public_at` with `availability_basis=historical_publication_time_assumed`; this is an explicit backtest assumption, while `first_seen_at` remains the actual backfill time. Review source timestamps and coverage before using these rows in an ML evaluation.
+The end date is exclusive. A date-range query skips Yahoo Finance and uses a 10-second-bounded RSS request; the default recent-news mode still supports Yahoo with RSS fallback. `--headlines-only` saves pending raw titles without an LLM request. `--classify-pending` processes at most `--max-new` titles and checkpoints each batch; failed titles remain retryable. Direct capture still saves each headline before classification. Only successfully classified `row_type=event` rows become event features. Gemini requests use a 30-second timeout by default; override it with `LLM_REQUEST_TIMEOUT_MS`. Google News RSS date searches are best-effort and return at most 20 results per ticker query, so they are not a verified or complete five-year archive. Historical rows store `available_at=public_at` with `availability_basis=historical_publication_time_assumed`; this is an explicit backtest assumption, while `first_seen_at` remains the actual backfill time. Review source timestamps and coverage before using these rows in an ML evaluation.
 
 ## 🗞️ Event Intelligence: First Increment
 

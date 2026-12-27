@@ -93,6 +93,32 @@ class TestDirectionBenchmark(unittest.TestCase):
                 prepared.df.loc[train_index, "Target_Next_Date"].max(), first_test
             )
 
+    def test_price_and_event_arms_use_identical_prediction_dates(self):
+        data = self.data.copy()
+        data["Event_Global_Count"] = (np.arange(len(data)) % 9 == 0).astype(float)
+        data["News_Feed_Available"] = 1.0
+        with patch(
+            "benchmark_direction.build_classifiers",
+            return_value={"fake": FakeDirectionalModel()},
+        ):
+            price_rows = walk_forward_direction(
+                data, "TEST", 1, initial_train_sessions=80,
+                sample_mask_column="News_Feed_Available", feature_set="price_only",
+            )
+            event_rows = walk_forward_direction(
+                data, "TEST", 1, initial_train_sessions=80,
+                extra_features=["Event_Global_Count"],
+                sample_mask_column="News_Feed_Available",
+                feature_set="price_plus_events",
+            )
+        price_dates = [row["Prediction_Date"] for row in price_rows]
+        event_dates = [row["Prediction_Date"] for row in event_rows]
+        self.assertEqual(price_dates, event_dates)
+        self.assertTrue(all(row["Feature_Set"] == "price_only" for row in price_rows))
+        self.assertTrue(all(
+            row["Feature_Set"] == "price_plus_events" for row in event_rows
+        ))
+
     def test_all_up_predictions_do_not_score_as_good_balanced_accuracy(self):
         predictions = pd.DataFrame({
             "Horizon_Sessions": [1] * 10,

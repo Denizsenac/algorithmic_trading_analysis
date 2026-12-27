@@ -186,6 +186,20 @@ class TestEventFeatures(unittest.TestCase):
         self.assertGreater(aapl.Event_Issuer_Count.sum(), 0)
         self.assertEqual(msft.Event_Issuer_Count.sum(), 0)
 
+    def test_sector_event_requires_matching_sector_map(self):
+        events = pd.DataFrame([{
+            "row_type": "event", "available_at": "2026-01-05T12:00:00Z",
+            "impact_scope": "sector", "affected_sectors": '["Technology"]',
+            "event_type": "chip export restriction", "severity": 4,
+            "classification_confidence": 0.9, "direction": "negative",
+        }])
+        matched = attach_event_features(
+            self.prices, events, "NVDA", "us", sector="Technology"
+        )
+        unmatched = attach_event_features(self.prices, events, "NVDA", "us")
+        self.assertGreater(matched.Event_Sector_Count.sum(), 0)
+        self.assertEqual(unmatched.Event_Sector_Count.sum(), 0)
+
     def test_incomplete_feed_does_not_mark_observed_coverage(self):
         events = pd.DataFrame([{
             "row_type": "coverage", "available_at": "2026-01-05T12:00:00Z",
@@ -203,6 +217,37 @@ class TestEventFeatures(unittest.TestCase):
         msft = attach_event_features(self.prices, events, "MSFT", "us")
         self.assertEqual(aapl.News_Feed_Available.sum(), 1)
         self.assertEqual(msft.News_Feed_Available.sum(), 0)
+
+    def test_uncapped_historical_coverage_marks_the_requested_date_range(self):
+        events = pd.DataFrame([{
+            "row_type": "coverage", "query_ticker": "AAPL",
+            "coverage_complete": True, "coverage_start": "2026-01-05",
+            "coverage_end": "2026-01-09", "result_limit_reached": False,
+        }])
+        featured = attach_event_features(self.prices, events, "AAPL", "us")
+        expected = self.index[
+            (self.index >= pd.Timestamp("2026-01-05"))
+            & (self.index < pd.Timestamp("2026-01-09"))
+        ]
+        self.assertEqual(featured.News_Feed_Available.sum(), len(expected))
+        self.assertTrue(featured.loc[expected, "News_Feed_Available"].eq(1).all())
+
+    def test_capped_historical_coverage_marks_only_observed_headline_sessions(self):
+        events = pd.DataFrame([
+            {
+                "row_type": "coverage", "event_group_id": "coverage-1",
+                "query_ticker": "AAPL", "coverage_complete": True,
+                "coverage_start": "2026-01-01", "coverage_end": "2026-02-01",
+                "result_limit_reached": True,
+            },
+            {
+                "row_type": "headline", "event_group_id": "headline-1",
+                "query_ticker": "AAPL", "available_at": "2026-01-05T12:00:00Z",
+            },
+        ])
+        featured = attach_event_features(self.prices, events, "AAPL", "us")
+        self.assertEqual(featured.News_Feed_Available.sum(), 1)
+        self.assertEqual(featured.loc["2026-01-06", "News_Feed_Available"], 1)
 
 
 class TestNewsCapture(unittest.TestCase):
@@ -276,21 +321,25 @@ class TestNewsCapture(unittest.TestCase):
             with patch.object(capture_news_events, "NewsFetcher", FakeNewsFetcher), \
                  patch.object(
                      capture_news_events, "analyze_news_event",
-                     return_value=self._analysis("Headline A"),
-                 ) as analyze, \
+                 ) as single_analyze, \
+                 patch.object(
+                     capture_news_events, "analyze_news_events_batch",
+                     return_value=[self._analysis("Headline A")],
+                 ) as batch_analyze, \
                  patch.object(capture_news_events.time, "sleep"):
                 capture_news_events.capture_events(
                     ["AAPL"], 1, output,
                     date_from="2026-01-01", date_to="2026-02-01",
                     headlines_only=True, max_headlines=10,
                 )
-                analyze.assert_not_called()
+                single_analyze.assert_not_called()
                 count = capture_news_events.classify_pending_headlines(
                     output, max_new=1
                 )
             saved = pd.read_csv(output)
 
         self.assertEqual(count, 1)
+        batch_analyze.assert_called_once_with(["Headline A"])
         self.assertEqual((saved.row_type == "event").sum(), 1)
         self.assertEqual((saved.row_type == "headline").sum(), 2)
         self.assertEqual(
@@ -303,6 +352,46 @@ class TestNewsCapture(unittest.TestCase):
             pd.to_datetime(event.available_at, utc=True),
             pd.to_datetime(event.public_at, utc=True),
         )
+
+    def test_failed_batch_is_persisted_and_can_be_resumed(self):
+        FakeNewsFetcher.articles = self._articles("Headline A", "Headline B")
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as temp_dir:
+            output = os.path.join(temp_dir, "events.csv")
+            with patch.object(capture_news_events, "NewsFetcher", FakeNewsFetcher), \
+                 patch.object(capture_news_events, "analyze_news_event"), \
+                 patch.object(capture_news_events.time, "sleep"):
+                capture_news_events.capture_events(
+                    ["AAPL"], 1, output,
+                    date_from="2026-01-01", date_to="2026-02-01",
+                    headlines_only=True, max_headlines=10,
+                )
+            with patch.object(
+                capture_news_events, "analyze_news_events_batch",
+                side_effect=RuntimeError("temporary service issue"),
+            ):
+                failed_count = capture_news_events.classify_pending_headlines(
+                    output, max_new=2, batch_size=2, pause_seconds=0
+                )
+            failed = pd.read_csv(output)
+            self.assertEqual(failed_count, 0)
+            self.assertTrue((
+                failed.loc[failed.row_type == "headline", "classification_status"]
+                == "failed"
+            ).all())
+            with patch.object(
+                capture_news_events, "analyze_news_events_batch",
+                return_value=[self._analysis("A"), self._analysis("B")],
+            ):
+                resumed_count = capture_news_events.classify_pending_headlines(
+                    output, max_new=2, batch_size=2, pause_seconds=0
+                )
+            resumed = pd.read_csv(output)
+        self.assertEqual(resumed_count, 2)
+        self.assertEqual((resumed.row_type == "event").sum(), 2)
+        self.assertTrue((
+            resumed.loc[resumed.row_type == "headline", "classification_status"]
+            == "classified"
+        ).all())
 
     def test_gemini_error_keeps_partial_archive_and_incomplete_coverage(self):
         FakeNewsFetcher.articles = self._articles("Headline A", "Headline B")
@@ -483,6 +572,27 @@ class TestLlmRequestTimeout(unittest.TestCase):
 
         http_options = create_client.call_args.kwargs["http_options"]
         self.assertEqual(http_options.timeout, 12345)
+
+    def test_batch_analyzer_returns_results_in_input_order(self):
+        result = {
+            "event_detected": True, "summary": "Company event",
+            "event_type": "earnings", "category": "other",
+            "impact_scope": "issuer", "countries": [], "named_entities": [],
+            "affected_tickers": [], "affected_sectors": [], "direction": "unclear",
+            "potential_channels": [], "severity": 2, "severity_rationale": "",
+            "classification_confidence": 0.8, "evidence": ["earnings"], "unknowns": [],
+        }
+        client = Mock()
+        client.interactions.create.return_value = SimpleNamespace(output_text=json.dumps({
+            "results": [
+                {"index": 1, **result, "event_type": "second"},
+                {"index": 0, **result, "event_type": "first"},
+            ]
+        }))
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+             patch.object(llm_event_analyzer.genai, "Client", return_value=client):
+            analyses = llm_event_analyzer.analyze_news_events_batch(["One", "Two"])
+        self.assertEqual([item["event_type"] for item in analyses], ["first", "second"])
 
 
 if __name__ == "__main__":

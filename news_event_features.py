@@ -55,6 +55,14 @@ def _event_scope(event, ticker, market, sector=None):
     return None
 
 
+def _as_bool(value):
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes"}
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return False
+    return bool(value)
+
+
 def attach_event_features(price_data, events, ticker, market, sector=None):
     """Attach rolling event aggregates using only timestamps known before a session.
 
@@ -91,9 +99,7 @@ def attach_event_features(price_data, events, ticker, market, sector=None):
                 "row_type", pd.Series("event", index=events.index)
             ).astype(str).str.lower()
             normal_events = events[row_types == "event"].copy()
-            coverage_rows = events[
-                row_types == "coverage"
-            ]
+            coverage_rows = events[row_types.isin({"coverage", "headline"})]
             normal_events["_dedupe_id"] = normal_events["event_group_id"].fillna(
                 normal_events.get("event_id", pd.Series("", index=normal_events.index))
             )
@@ -102,7 +108,50 @@ def attach_event_features(price_data, events, ticker, market, sector=None):
                 normal_events.drop_duplicates("_dedupe_id", keep="first"),
                 coverage_rows,
             ]).sort_index()
+        aliases = {ticker.upper(), ticker.upper().removesuffix(".IS")}
+
+        def mark_next_session(event):
+            available = pd.to_datetime(
+                event.get("available_at"), utc=True, errors="coerce"
+            )
+            if pd.isna(available):
+                return
+            local_date = available.tz_convert(
+                "Europe/Istanbul" if market == "bist" else "America/New_York"
+            ).tz_localize(None).normalize()
+            pos = sessions.searchsorted(local_date, side="left")
+            if pos < len(sessions) and sessions[pos] == local_date:
+                pos += 1  # conservatively lag every publication by one session
+            if pos < len(sessions):
+                raw.loc[sessions[pos], coverage_column] = 1.0
+
         for _, event in events.iterrows():
+            row_type = str(event.get("row_type", "event")).lower()
+            query_ticker = str(event.get("query_ticker", "")).upper()
+            if row_type == "coverage":
+                if query_ticker not in aliases or not _as_bool(
+                    event.get("coverage_complete", False)
+                ):
+                    continue
+                start_text = str(event.get("coverage_start", "") or "").strip()
+                end_text = str(event.get("coverage_end", "") or "").strip()
+                capped = _as_bool(event.get("result_limit_reached", False))
+                if start_text and end_text and not capped:
+                    start = pd.to_datetime(start_text, errors="coerce")
+                    end = pd.to_datetime(end_text, errors="coerce")
+                    if pd.notna(start) and pd.notna(end) and start < end:
+                        covered = (sessions >= start.normalize()) & (sessions < end.normalize())
+                        raw.loc[sessions[covered], coverage_column] = 1.0
+                    continue
+                # A live query or capped historical month cannot establish
+                # zero-news days. Mark only its observed query date if present.
+                if not start_text or not end_text:
+                    mark_next_session(event)
+                continue
+            if row_type == "headline":
+                if query_ticker in aliases:
+                    mark_next_session(event)
+                continue
             available = pd.to_datetime(event.get("available_at"), utc=True, errors="coerce")
             if pd.isna(available):
                 continue
@@ -115,17 +164,6 @@ def attach_event_features(price_data, events, ticker, market, sector=None):
             if pos >= len(sessions):
                 continue
             date = sessions[pos]
-            if str(event.get("row_type", "event")).lower() == "coverage":
-                complete = event.get("coverage_complete", False)
-                if isinstance(complete, str):
-                    complete = complete.strip().lower() in {"true", "1", "yes"}
-                if not complete:
-                    continue
-                query_ticker = str(event.get("query_ticker", "")).upper()
-                aliases = {ticker.upper(), ticker.upper().removesuffix(".IS")}
-                if query_ticker in aliases:
-                    raw.loc[date, coverage_column] = 1.0
-                continue
             if str(event.get("event_detected", "true")).lower() in {"false", "0", "no"}:
                 continue
             scope = _event_scope(event, ticker, market, sector)

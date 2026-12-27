@@ -9,7 +9,7 @@ from datetime import date, datetime, timezone
 
 import pandas as pd
 
-from llm_event_analyzer import analyze_news_event
+from llm_event_analyzer import analyze_news_event, analyze_news_events_batch
 from news_fetcher import NewsFetcher
 
 
@@ -79,10 +79,14 @@ def _build_event_record(headline, analysis):
     }
 
 
-def classify_pending_headlines(output, max_new):
+def classify_pending_headlines(output, max_new, batch_size=10, pause_seconds=4.5):
     """Classify archived raw headlines without fetching the feed a second time."""
     if max_new < 1:
         raise ValueError("max_new en az 1 olmalıdır")
+    if batch_size < 1:
+        raise ValueError("batch_size en az 1 olmalıdır")
+    if pause_seconds < 0:
+        raise ValueError("pause_seconds negatif olamaz")
     if not os.path.exists(output):
         raise RuntimeError(f"Haber arşivi bulunamadı: {output}")
     existing = pd.read_csv(output)
@@ -106,9 +110,9 @@ def classify_pending_headlines(output, max_new):
     ) if "headline_id" in existing.columns else set()
     classified = 0
     changed_without_classification = False
+    batch_failed = False
+    work = []
     for row_index, headline in headline_rows.iterrows():
-        if classified >= max_new:
-            break
         headline_id = str(headline.get("headline_id", "")).strip()
         if not headline_id:
             headline_id = str(headline.get("event_id", "")).removeprefix("headline:")
@@ -116,28 +120,48 @@ def classify_pending_headlines(output, max_new):
             existing.loc[row_index, "classification_status"] = "classified"
             changed_without_classification = True
             continue
-        try:
-            analysis = analyze_news_event(str(headline.get("title", "")))
-            event = _build_event_record(headline, analysis)
-        except Exception as exc:
-            existing.loc[row_index, "classification_status"] = "failed"
-            existing.loc[row_index, "classification_error_type"] = type(exc).__name__
-            existing.to_csv(output, index=False, encoding="utf-8-sig")
-            print(f"Gemini sınıflandırması başarısız; kalan başlıklar beklemede: {exc}")
+        work.append((row_index, headline.copy(), headline_id))
+        if len(work) >= max_new:
             break
 
-        existing.loc[row_index, "classification_status"] = "classified"
-        existing.loc[row_index, "classification_error_type"] = ""
-        existing = pd.concat([existing, pd.DataFrame([event])], ignore_index=True)
+    batches = [work[start:start + batch_size] for start in range(0, len(work), batch_size)]
+    for batch_number, batch in enumerate(batches, start=1):
+        try:
+            analyses = analyze_news_events_batch([
+                str(headline.get("title", "")) for _, headline, _ in batch
+            ])
+            records = [
+                _build_event_record(headline, analysis)
+                for (_, headline, _), analysis in zip(batch, analyses)
+            ]
+        except Exception as exc:
+            batch_failed = True
+            for row_index, _, _ in batch:
+                existing.loc[row_index, "classification_status"] = "failed"
+                existing.loc[row_index, "classification_error_type"] = type(exc).__name__
+            existing.to_csv(output, index=False, encoding="utf-8-sig")
+            print(
+                f"Gemini batch {batch_number}/{len(batches)} failed; "
+                f"remaining headlines can be retried: {exc}"
+            )
+            break
+
+        for (row_index, _, headline_id), event in zip(batch, records):
+            existing.loc[row_index, "classification_status"] = "classified"
+            existing.loc[row_index, "classification_error_type"] = ""
+            known_events.add(headline_id)
+            classified += 1
+        existing = pd.concat([existing, pd.DataFrame(records)], ignore_index=True)
         existing.to_csv(output, index=False, encoding="utf-8-sig")
-        known_events.add(headline_id)
-        classified += 1
-        print(f"Classified {headline.get('query_ticker', '')}: {str(headline.get('title', ''))[:90]}")
-        if classified < max_new:
-            time.sleep(5)
+        print(
+            f"Classified {classified}/{min(max_new, len(work))} headlines "
+            f"({batch_number}/{len(batches)} batch; event records {len(known_events)})."
+        )
+        if batch_number < len(batches) and pause_seconds:
+            time.sleep(pause_seconds)
     if changed_without_classification:
         existing.to_csv(output, index=False, encoding="utf-8-sig")
-    if classified == 0 and not headline_rows.empty:
+    if classified == 0 and not headline_rows.empty and not batch_failed:
         print("Bekleyen başlık bulunamadı; mevcut sınıflandırma durumu korunuyor.")
     else:
         print(f"Classified {classified} pending headline(s) in {output}")
@@ -388,6 +412,14 @@ def main():
         help="Headlines-only modeunda arşivlenecek yeni başlık üst sınırı",
     )
     parser.add_argument("--output", default="news_events.csv")
+    parser.add_argument(
+        "--batch-size", type=int, default=10,
+        help="--classify-pending için bir Gemini isteğindeki başlık sayısı",
+    )
+    parser.add_argument(
+        "--pause-seconds", type=float, default=4.5,
+        help="Gemini batch çağrıları arasındaki bekleme süresi",
+    )
     parser.add_argument("--from-date", help="Historical Google RSS range start (YYYY-MM-DD)")
     parser.add_argument("--to-date", help="Historical Google RSS range end, exclusive (YYYY-MM-DD)")
     modes = parser.add_mutually_exclusive_group()
@@ -408,7 +440,9 @@ def main():
         if args.classify_pending:
             if args.from_date or args.to_date:
                 parser.error("--classify-pending ile tarih aralığı verilmez")
-            classify_pending_headlines(args.output, args.max_new)
+            classify_pending_headlines(
+                args.output, args.max_new, args.batch_size, args.pause_seconds
+            )
         else:
             capture_events(
                 [ticker.upper() for ticker in args.tickers], args.max_new, args.output,
