@@ -106,7 +106,7 @@ algorithmic_trading_analysis/
 
 ## 📱 QuantAI Pocket (installable mobile app)
 
-The default experience is a lightweight, English-language progressive web app for a personal stock and fund watchlist. It includes a portfolio with share count and average cost, a monthly budget, price alerts, watchlist and market headlines, and browser notifications while the app is open. Watchlist and portfolio settings stay in the browser on that device. Market quotes and headlines use Yahoo Finance and may be delayed.
+The default experience is a lightweight, English-language progressive web app for a personal stock and fund watchlist. It includes a portfolio with share count and average cost, an investment budget, price alerts, watchlist and market headlines, and browser notifications while the app is open. Watchlist and portfolio settings stay in the browser on that device. Market quotes and headlines use Yahoo Finance and may be delayed.
 
 Run the mobile app and API from the project root:
 
@@ -114,7 +114,7 @@ Run the mobile app and API from the project root:
 python mobile_app.py
 ```
 
-Open `http://localhost:8000` on your phone and use **Add to Home Screen** in the browser menu to install it. For a phone on the same Wi-Fi network, open `http://<computer-local-IP>:8000`. HTTPS is required for installation and notifications on hosted domains. Price and headline checks run while the app is open; background push notifications need a hosted deployment with push credentials. The older QuantAI research and backtesting terminal remains available separately at `http://localhost:8501` by running `streamlit run app.py`.
+Open `http://localhost:8000` on the computer for local development. To install on a phone, deploy the app behind HTTPS and open that HTTPS address on the phone; secure HTTPS is required by mobile browsers for PWA installation and notifications. Price and headline checks run while the app is open; background push notifications need a hosted deployment with push credentials. The older QuantAI research and backtesting terminal remains available separately at `http://localhost:8501` by running `streamlit run app.py`.
 
 The installable app files live in `mobile/`; the small FastAPI market-data service is `mobile_app.py`.
 
