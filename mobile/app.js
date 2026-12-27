@@ -1,27 +1,111 @@
-const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
-const load=()=>{try{return JSON.parse(localStorage.getItem('quantai-assets')||'[]')}catch{return []}};
-let assets=load(),quotes={},editing=null,seenNews=JSON.parse(localStorage.getItem('quantai-seen-news')||'{}'),pollBusy=false;
-const save=()=>localStorage.setItem('quantai-assets',JSON.stringify(assets));
-const money=(v,c='USD')=>new Intl.NumberFormat('en-US',{style:'currency',currency:c,maximumFractionDigits:2}).format(Number(v)||0);
-function toast(t){const el=$('#toast');el.textContent=t;el.classList.add('show');setTimeout(()=>el.classList.remove('show'),2500)}
-function page(name){$$('.page').forEach(x=>x.classList.toggle('active',x.id===name));$$('.nav-item').forEach(x=>x.classList.toggle('active',x.dataset.page===name));window.scrollTo({top:0,behavior:'smooth'});if(name==='alerts')renderAlerts()}
-$$('.nav-item').forEach(b=>b.onclick=()=>page(b.dataset.page));
-function render(){const list=$('#assets');list.innerHTML='';$('#emptyState').style.display=assets.length?'none':'block';$('#watchCount').textContent=`${assets.length} asset${assets.length===1?'':'s'}`;
- assets.forEach(a=>{const q=quotes[a.symbol],change=q?.change_pct??0,card=document.createElement('article');card.className='asset-card';card.innerHTML=`<div class="asset-top"><div class="ticker-icon">${a.symbol.replace('.IS','').slice(0,2)}</div><div><div class="asset-symbol">${a.symbol}</div><div class="asset-name">${a.shares?`${a.shares} shares · `:''}${a.name||'Tap to manage asset'}</div></div></div><div class="quote"><strong>${q?money(q.price,a.currency):'—'}</strong><small class="${change>=0?'positive':'negative'}">${q?`${change>=0?'+':''}${change.toFixed(2)}%`:'Loading quote'}</small></div>`;card.onclick=()=>openEdit(a.symbol);list.append(card)});
- const held=assets.filter(a=>a.shares&&quotes[a.symbol]);let value=held.reduce((n,a)=>n+a.shares*quotes[a.symbol].price,0),cost=held.reduce((n,a)=>n+a.shares*(a.cost||0),0),pnl=value-cost,currency=held[0]?.currency||'USD';$('#portfolioValue').textContent=money(value,currency);$('#portfolioPnl').textContent=held.length?`${pnl>=0?'+':''}${money(pnl,currency)} unrealized · ${cost?`${(pnl/cost*100).toFixed(2)}%`:''}`:'Add holdings to get started';$('#portfolioPnl').className=held.length?(pnl>=0?'positive':'negative'):'muted';let budget=JSON.parse(localStorage.getItem('quantai-budget')||'null');if(budget?.amount){$('#budgetCard').classList.remove('hidden');let used=assets.filter(a=>a.shares).reduce((n,a)=>n+a.shares*(a.cost||0),0),pct=used/budget.amount*100;$('#budgetCaption').textContent=`${money(used,budget.currency)} invested cost basis`;$('#budgetProgress').textContent=`${Math.round(pct)}%`;$('#budgetBar').style.width=`${Math.min(pct,100)}%`}else $('#budgetCard').classList.add('hidden');renderPortfolio();renderAlerts();}
-function renderPortfolio(){const el=$('#portfolioList'),held=assets.filter(a=>a.shares);el.innerHTML=held.length?'':'<div class="empty"><h3>No positions added</h3><p>Tap a watchlist asset and enter your shares and average cost.</p><button class="primary-button" onclick="page(\'home\')">Go to my assets</button></div>';held.forEach(a=>{let q=quotes[a.symbol],pnl=q?a.shares*(q.price-(a.cost||0)):0;el.insertAdjacentHTML('beforeend',`<article class="asset-card"><div class="asset-top"><div class="ticker-icon">${a.symbol.slice(0,2)}</div><div><div class="asset-symbol">${a.symbol}</div><div class="asset-name">${a.shares} shares · avg ${money(a.cost,a.currency)}</div></div></div><div class="quote"><strong>${q?money(a.shares*q.price,a.currency):'—'}</strong><small class="${pnl>=0?'positive':'negative'}">${q?`${pnl>=0?'+':''}${money(pnl,a.currency)} P&amp;L`:''}</small></div></article>`)})}
-function renderAlerts(){const el=$('#alertsList'),items=assets.filter(a=>a.alert||a.lastNotice);el.innerHTML=items.length?'':'<div class="empty"><h3>No active alerts</h3><p>Tap an asset and enter a target price to create an alert.</p><button class="primary-button" onclick="page(\'home\')">Choose an asset</button></div>';items.forEach(a=>{let q=quotes[a.symbol];el.insertAdjacentHTML('beforeend',`<article class="asset-card" onclick="openEdit('${a.symbol}')"><div class="asset-top"><div class="ticker-icon">◉</div><div><div class="asset-symbol">${a.symbol}</div><div class="asset-name">${a.alert?`Price target ${money(a.alert,a.currency)}`:'Portfolio alert'}</div></div></div><div class="quote"><strong>${q?money(q.price,a.currency):'—'}</strong><small class="muted">Tap to edit</small></div></article>`)})}
-async function getQuote(symbol){try{let r=await fetch(`/api/quote/${encodeURIComponent(symbol)}`);if(!r.ok)throw Error();let q=await r.json();quotes[symbol]=q;return q}catch{quotes[symbol]=null}}
-async function refresh(){if(pollBusy)return;pollBusy=true;await Promise.all(assets.map(async a=>{let old=quotes[a.symbol],q=await getQuote(a.symbol);if(!q)return;if(a.alert&&((old?.price<a.alert&&q.price>=a.alert)||(old?.price>a.alert&&q.price<=a.alert))){notify(`${a.symbol} reached ${money(a.alert,a.currency)}`);a.lastNotice='Price alert triggered';a.alert=0;save()}if(old&&a.shares){let delta=(q.price/old.price-1)*100;if(Math.abs(delta)>=3&&Date.now()-(a.lastMoveAt||0)>3600000){notify(`${a.symbol} moved ${delta>0?'+':''}${delta.toFixed(2)}%`);a.lastMoveAt=Date.now();save()}}}));render();pollBusy=false}
-async function fetchNews(symbol,target){try{let r=await fetch(`/api/news/${encodeURIComponent(symbol)}`);if(!r.ok)return;let data=await r.json();if(target==='#marketNews'){$(target).innerHTML=data.items.length?data.items.slice(0,5).map(n=>newsHtml(n)).join(''):'<div class="muted">No recent market headlines found.</div>';return}let prior=seenNews[symbol]||[];let fresh=data.items.filter(n=>n.title&&!prior.includes(n.title));if(fresh.length&&prior.length){notify(`New ${symbol} headline: ${fresh[0].title}`);assets.find(a=>a.symbol===symbol).lastNotice='New headline'}seenNews[symbol]=data.items.map(n=>n.title).filter(Boolean).slice(0,20);localStorage.setItem('quantai-seen-news',JSON.stringify(seenNews));save()}catch{}}
-function newsHtml(n){return `<article class="news-card"><a href="${safeUrl(n.url)}" target="_blank" rel="noopener">${esc(n.title||'Market headline')}</a><small>${esc(n.publisher||'Market news')} · ${esc((n.date||'').slice(0,10))}</small></article>`}function esc(x){return String(x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}function safeUrl(x){try{let u=new URL(x);return ['http:','https:'].includes(u.protocol)?u.href:'#'}catch{return '#'}}
-function notify(message){toast(message);if('Notification'in window&&Notification.permission==='granted')new Notification('QuantAI Pocket',{body:message,icon:'/assets/icon.svg'})}
-async function enableNotify(){if(!('Notification'in window)){toast('Notifications are not supported by this browser');return}let p=await Notification.requestPermission();toast(p==='granted'?'Notifications enabled':'Notification permission not granted')}
-$('#notifyBtn').onclick=enableNotify;$('#settingsNotify').onclick=enableNotify;$('#refreshNews').onclick=()=>fetchNews('SPY','#marketNews');
-function openAdd(){editing=null;$('#dialogTitle').textContent='Add an asset';$('#symbolInput').value='';$('#sharesInput').value='';$('#costInput').value='';$('#alertInput').value='';$('#removeAsset').classList.add('hidden');$('#assetDialog').showModal()}
-function openEdit(symbol){let a=assets.find(x=>x.symbol===symbol);if(!a)return;editing=symbol;$('#dialogTitle').textContent=symbol;$('#symbolInput').value=a.symbol;$('#sharesInput').value=a.shares||'';$('#costInput').value=a.cost||'';$('#alertInput').value=a.alert||'';$('#removeAsset').classList.remove('hidden');$('#assetDialog').showModal()}
-$('#addOpen').onclick=$('#emptyAdd').onclick=openAdd;$('#assetForm').onsubmit=e=>{e.preventDefault();let symbol=$('#symbolInput').value.trim().toUpperCase().replace(/\s/g,'');if(!symbol)return;let old=assets.find(a=>a.symbol===editing),currency=symbol.endsWith('.IS')?'TRY':($('#currency').value||'USD'),a={symbol,name:old?.name||'',currency,shares:Number($('#sharesInput').value)||0,cost:Number($('#costInput').value)||0,alert:Number($('#alertInput').value)||0};if(editing&&editing!==symbol)assets=assets.filter(x=>x.symbol!==editing);let idx=assets.findIndex(x=>x.symbol===symbol);if(idx>=0)assets[idx]=a;else assets.push(a);save();$('#assetDialog').close();render();refresh();fetchNews(symbol,'');toast(`${symbol} saved to your list`)};
-$('#removeAsset').onclick=()=>{assets=assets.filter(a=>a.symbol!==editing);save();$('#assetDialog').close();render();toast('Asset removed')};
-$('#saveBudget').onclick=()=>{localStorage.setItem('quantai-budget',JSON.stringify({amount:Number($('#budget').value)||0,currency:$('#currency').value}));$('#budgetStatus').textContent='Budget saved on this device.';toast('Budget saved')};let b=JSON.parse(localStorage.getItem('quantai-budget')||'null');if(b){$('#budget').value=b.amount;$('#currency').value=b.currency}
-if('serviceWorker'in navigator)navigator.serviceWorker.register('/assets/sw.js').catch(()=>{});
-render();refresh();fetchNews('SPY','#marketNews');assets.forEach(a=>fetchNews(a.symbol,''));setInterval(()=>{refresh();assets.forEach(a=>fetchNews(a.symbol,''))},60000);
+const $ = selector => document.querySelector(selector);
+const $$ = selector => [...document.querySelectorAll(selector)];
+const load = () => { try { return JSON.parse(localStorage.getItem('quantai-assets') || '[]'); } catch { return []; } };
+let assets = load().map(asset => ({ ...asset, market: asset.market || (asset.symbol.endsWith('.IS') ? 'BIST' : 'US'), currency: asset.currency || (asset.symbol.endsWith('.IS') ? 'TRY' : 'USD') })), quotes = {}, editing = null, seenNews = JSON.parse(localStorage.getItem('quantai-seen-news') || '{}'), pollBusy = false;
+const save = () => localStorage.setItem('quantai-assets', JSON.stringify(assets));
+const money = (value, currency = 'USD') => new Intl.NumberFormat('en-US', { style: 'currency', currency, maximumFractionDigits: 2 }).format(Number(value) || 0);
+const pnlValue = asset => asset.pnlMode === 'percent' ? (Number(asset.invested || 0) * Number(asset.pnlInput || 0) / 100) : Number(asset.pnlInput || 0);
+function position(asset) {
+  const q = quotes[asset.symbol];
+  if (Number(asset.invested) > 0) {
+    const cost = Number(asset.invested), pnl = pnlValue(asset);
+    return { cost, pnl, value: cost + pnl, percent: cost ? pnl / cost * 100 : 0 };
+  }
+  if (Number(asset.shares) > 0) {
+    const cost = Number(asset.shares) * Number(asset.cost || 0), value = Number(asset.shares) * Number(q?.price || asset.cost || 0), pnl = value - cost;
+    return { cost, pnl, value, percent: cost ? pnl / cost * 100 : 0 };
+  }
+  return null;
+}
+function toast(message) { const el = $('#toast'); el.textContent = message; el.classList.add('show'); setTimeout(() => el.classList.remove('show'), 2500); }
+function page(name) { $$('.page').forEach(el => el.classList.toggle('active', el.id === name)); $$('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.page === name)); window.scrollTo({ top: 0, behavior: 'smooth' }); if (name === 'alerts') renderAlerts(); }
+$$('.nav-item').forEach(button => button.onclick = () => page(button.dataset.page));
+function render() {
+  const list = $('#assets'); list.innerHTML = ''; $('#emptyState').style.display = assets.length ? 'none' : 'block';
+  $('#watchCount').textContent = `${assets.length} asset${assets.length === 1 ? '' : 's'}`;
+  assets.forEach(asset => {
+    const quote = quotes[asset.symbol], change = quote?.change_pct ?? 0, card = document.createElement('article');
+    card.className = 'asset-card';
+    card.innerHTML = `<div class="asset-top"><div class="ticker-icon">${esc(asset.symbol.replace('.IS', '').slice(0, 2))}</div><div><div class="asset-symbol">${esc(asset.symbol)}</div><div class="asset-name">${asset.market === 'BIST' ? 'Borsa Istanbul' : 'United States'} · ${asset.shares ? `${asset.shares} shares · ` : ''}${asset.invested ? `${money(asset.invested, asset.currency)} invested` : 'Tap to manage asset'}</div></div></div><div class="quote"><strong>${quote ? money(quote.price, asset.currency) : '—'}</strong><small class="${change >= 0 ? 'positive' : 'negative'}">${quote ? `${change >= 0 ? '+' : ''}${change.toFixed(2)}%` : 'Loading quote'}</small></div>`;
+    card.onclick = () => openEdit(asset.symbol); list.append(card);
+  });
+  const positions = assets.map(asset => ({ asset, detail: position(asset) })).filter(item => item.detail);
+  const currencies = [...new Set(positions.map(item => item.asset.currency))];
+  const valueText = currencies.length ? currencies.map(currency => money(positions.filter(item => item.asset.currency === currency).reduce((sum, item) => sum + item.detail.value, 0), currency)).join(' · ') : money(0, 'USD');
+  const pnlText = currencies.map(currency => { const amount = positions.filter(item => item.asset.currency === currency).reduce((sum, item) => sum + item.detail.pnl, 0); return `${amount >= 0 ? '+' : ''}${money(amount, currency)}`; }).join(' · ');
+  $('#portfolioValue').textContent = valueText;
+  $('#portfolioPnl').textContent = positions.length ? `${pnlText} unrealized P/L` : 'Add holdings to get started';
+  $('#portfolioPnl').className = positions.length && positions.every(item => item.detail.pnl >= 0) ? 'positive' : positions.some(item => item.detail.pnl < 0) ? 'negative' : 'muted';
+  const budget = JSON.parse(localStorage.getItem('quantai-budget') || 'null');
+  if (budget?.amount) {
+    $('#budgetCard').classList.remove('hidden');
+    const used = positions.filter(item => item.asset.currency === budget.currency).reduce((sum, item) => sum + item.detail.cost, 0), percent = used / budget.amount * 100;
+    $('#budgetCaption').textContent = `${money(used, budget.currency)} invested cost basis`;
+    $('#budgetProgress').textContent = `${Math.round(percent)}%`; $('#budgetBar').style.width = `${Math.min(percent, 100)}%`;
+  } else $('#budgetCard').classList.add('hidden');
+  renderPortfolio(); renderAlerts();
+}
+function renderPortfolio() {
+  const el = $('#portfolioList'), positions = assets.map(asset => ({ asset, detail: position(asset) })).filter(item => item.detail);
+  el.innerHTML = positions.length ? '' : '<div class="empty"><h3>No positions added</h3><p>Tap a watchlist asset and enter shares and average cost, or total invested amount and P/L.</p><button class="primary-button" onclick="page(\'home\')">Go to my assets</button></div>';
+  positions.forEach(({ asset, detail }) => {
+    const sign = detail.pnl >= 0 ? '+' : '', card = document.createElement('article'); card.className = 'asset-card'; card.onclick = () => openEdit(asset.symbol);
+    card.innerHTML = `<div class="asset-top"><div class="ticker-icon">${esc(asset.symbol.replace('.IS', '').slice(0, 2))}</div><div><div class="asset-symbol">${esc(asset.symbol)} <span class="market-tag">${asset.market === 'BIST' ? 'BIST' : 'US'}</span></div><div class="asset-name">Invested ${money(detail.cost, asset.currency)} · ${detail.percent >= 0 ? '+' : ''}${detail.percent.toFixed(2)}%</div></div></div><div class="quote"><strong>${money(detail.value, asset.currency)}</strong><small class="${detail.pnl >= 0 ? 'positive' : 'negative'}">${sign}${money(detail.pnl, asset.currency)} P&amp;L</small></div>`;
+    el.append(card);
+  });
+}
+function renderAlerts() {
+  const el = $('#alertsList'), items = assets.filter(asset => asset.alert || asset.lastNotice);
+  el.innerHTML = items.length ? '' : '<div class="empty"><h3>No active alerts</h3><p>Tap an asset and enter a target price to create an alert.</p><button class="primary-button" onclick="page(\'home\')">Choose an asset</button></div>';
+  items.forEach(asset => { const quote = quotes[asset.symbol], card = document.createElement('article'); card.className = 'asset-card'; card.onclick = () => openEdit(asset.symbol); card.innerHTML = `<div class="asset-top"><div class="ticker-icon">◉</div><div><div class="asset-symbol">${esc(asset.symbol)}</div><div class="asset-name">${asset.alert ? `Price target ${money(asset.alert, asset.currency)}` : esc(asset.lastNotice)}</div></div></div><div class="quote"><strong>${quote ? money(quote.price, asset.currency) : '—'}</strong><small class="muted">Tap to edit</small></div>`; el.append(card); });
+}
+async function getQuote(symbol) { try { const response = await fetch(`/api/quote/${encodeURIComponent(symbol)}`); if (!response.ok) throw Error(); quotes[symbol] = await response.json(); return quotes[symbol]; } catch { quotes[symbol] = null; } }
+async function refresh() {
+  if (pollBusy) return; pollBusy = true;
+  await Promise.all(assets.map(async asset => {
+    const old = quotes[asset.symbol], quote = await getQuote(asset.symbol); if (!quote) return;
+    if (asset.alert && ((old?.price < asset.alert && quote.price >= asset.alert) || (old?.price > asset.alert && quote.price <= asset.alert))) { notify(`${asset.symbol} reached ${money(asset.alert, asset.currency)}`); asset.lastNotice = 'Price alert triggered'; asset.alert = 0; save(); }
+    if (old && asset.shares) { const delta = (quote.price / old.price - 1) * 100; if (Math.abs(delta) >= 3 && Date.now() - (asset.lastMoveAt || 0) > 3600000) { notify(`${asset.symbol} moved ${delta > 0 ? '+' : ''}${delta.toFixed(2)}%`); asset.lastMoveAt = Date.now(); save(); } }
+  })); render(); pollBusy = false;
+}
+async function fetchNews(symbol, target) {
+  try {
+    const response = await fetch(`/api/news/${encodeURIComponent(symbol)}`); if (!response.ok) return; const data = await response.json();
+    if (target === '#marketNews') { $(target).innerHTML = data.items.length ? data.items.slice(0, 5).map(newsHtml).join('') : '<div class="muted">No recent market headlines found.</div>'; return; }
+    const prior = seenNews[symbol] || [], fresh = data.items.filter(item => item.title && !prior.includes(item.title));
+    if (fresh.length && prior.length) { notify(`New ${symbol} headline: ${fresh[0].title}`); const asset = assets.find(item => item.symbol === symbol); if (asset) asset.lastNotice = 'New headline'; }
+    seenNews[symbol] = data.items.map(item => item.title).filter(Boolean).slice(0, 20); localStorage.setItem('quantai-seen-news', JSON.stringify(seenNews)); save();
+  } catch { }
+}
+function newsHtml(item) { return `<article class="news-card"><a href="${safeUrl(item.url)}" target="_blank" rel="noopener">${esc(item.title || 'Market headline')}</a><small>${esc(item.publisher || 'Market news')} · ${esc((item.date || '').slice(0, 10))}</small></article>`; }
+function esc(value) { return String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]); }
+function safeUrl(value) { try { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) ? url.href : '#'; } catch { return '#'; } }
+function notify(message) { toast(message); if ('Notification' in window && Notification.permission === 'granted') new Notification('QuantAI Pocket', { body: message, icon: '/assets/icon.svg' }); }
+async function enableNotify() { if (!('Notification' in window)) { toast('Notifications are not supported by this browser'); return; } const permission = await Notification.requestPermission(); toast(permission === 'granted' ? 'Notifications enabled' : 'Notification permission not granted'); }
+$('#notifyBtn').onclick = enableNotify; $('#settingsNotify').onclick = enableNotify; $('#refreshNews').onclick = () => fetchNews('SPY', '#marketNews');
+function setMarketDefaults() { $('#assetCurrency').value = $('#marketInput').value === 'BIST' ? 'TRY' : 'USD'; }
+$('#marketInput').onchange = setMarketDefaults;
+function clearPositionInputs() { $('#sharesInput').value = ''; $('#costInput').value = ''; $('#investedInput').value = ''; $('#pnlInput').value = ''; $('#pnlMode').value = 'amount'; }
+function openAdd() {
+  editing = null; $('#dialogTitle').textContent = 'Add an asset'; $('#symbolInput').value = ''; $('#marketInput').value = 'US'; setMarketDefaults(); clearPositionInputs(); $('#alertInput').value = ''; $('#removeAsset').classList.add('hidden'); $('#assetDialog').showModal();
+}
+function openEdit(symbol) {
+  const asset = assets.find(item => item.symbol === symbol); if (!asset) return;
+  editing = symbol; $('#dialogTitle').textContent = symbol; $('#symbolInput').value = asset.symbol; $('#marketInput').value = asset.market || (asset.symbol.endsWith('.IS') ? 'BIST' : 'US'); $('#assetCurrency').value = asset.currency || (asset.market === 'BIST' ? 'TRY' : 'USD');
+  $('#sharesInput').value = asset.shares || ''; $('#costInput').value = asset.cost || ''; $('#investedInput').value = asset.invested || ''; $('#pnlMode').value = asset.pnlMode || 'amount'; $('#pnlInput').value = asset.pnlInput ?? ''; $('#alertInput').value = asset.alert || ''; $('#removeAsset').classList.remove('hidden'); $('#assetDialog').showModal();
+}
+$('#addOpen').onclick = $('#emptyAdd').onclick = openAdd;
+$('#assetForm').onsubmit = event => {
+  event.preventDefault(); let ticker = $('#symbolInput').value.trim().toUpperCase().replace(/\s/g, ''); const market = $('#marketInput').value;
+  ticker = ticker.replace(/\.IS$/, ''); if (!/^[A-Z0-9.^_-]{1,15}$/.test(ticker)) { toast('Enter a valid ticker symbol'); return; }
+  const symbol = market === 'BIST' ? `${ticker}.IS` : ticker, old = assets.find(asset => asset.symbol === editing), invested = Number($('#investedInput').value) || 0;
+  const asset = { symbol, market, currency: $('#assetCurrency').value, shares: Number($('#sharesInput').value) || 0, cost: Number($('#costInput').value) || 0, invested, pnlMode: $('#pnlMode').value, pnlInput: Number($('#pnlInput').value) || 0, alert: Number($('#alertInput').value) || 0, name: old?.name || '' };
+  if (editing && editing !== symbol) assets = assets.filter(item => item.symbol !== editing);
+  const index = assets.findIndex(item => item.symbol === symbol); if (index >= 0) assets[index] = asset; else assets.push(asset);
+  save(); $('#assetDialog').close(); render(); refresh(); fetchNews(symbol, ''); toast(`${symbol} saved to your list`);
+};
+$('#removeAsset').onclick = () => { assets = assets.filter(asset => asset.symbol !== editing); save(); $('#assetDialog').close(); render(); toast('Asset removed'); };
+$('#saveBudget').onclick = () => { localStorage.setItem('quantai-budget', JSON.stringify({ amount: Number($('#budget').value) || 0, currency: $('#currency').value })); $('#budgetStatus').textContent = 'Budget saved on this device.'; render(); toast('Budget saved'); };
+const budget = JSON.parse(localStorage.getItem('quantai-budget') || 'null'); if (budget) { $('#budget').value = budget.amount; $('#currency').value = budget.currency; }
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/assets/sw.js').catch(() => {});
+render(); refresh(); fetchNews('SPY', '#marketNews'); assets.forEach(asset => fetchNews(asset.symbol, '')); setInterval(() => { refresh(); assets.forEach(asset => fetchNews(asset.symbol, '')); }, 60000);
