@@ -44,6 +44,15 @@ BIST_BANK_PEER_FEATURES = tuple(
         f"BIST_Bank_Relative_Return_{window}d",
     )
 )
+CROSS_SECTIONAL_BREADTH_FEATURES = tuple(
+    name
+    for window in (1, 5)
+    for name in (
+        f"Peer_Up_Breadth_{window}d",
+        f"Peer_Median_Return_{window}d",
+        f"Peer_Return_IQR_{window}d",
+    )
+)
 TRAILING_TRAINING_WINDOWS = (252, 504)
 
 
@@ -119,6 +128,58 @@ def add_bist_bank_peer_features(panel, bank_tickers=BIST_BANK_TICKERS, minimum_p
                 own_returns - peer_values, nan=0.0, posinf=0.0, neginf=0.0
             )
     return result
+
+
+def add_cross_sectional_breadth_features(panel, minimum_peers=5):
+    """Add leave-one-ticker-out market breadth using same-date known returns.
+
+    BIST and US names are grouped separately. For each row, the target ticker
+    is removed before calculating peer breadth, median return, and IQR. These
+    are contemporaneous close-to-close features: this benchmark assumes the
+    forecast is made after the prediction date's close.
+    """
+    if minimum_peers < 1:
+        raise ValueError("minimum_peers en az 1 olmalıdır")
+    required = {"Prediction_Date", "Ticker", "Return_1d", "Return_5d"}
+    missing = required.difference(panel.columns)
+    if missing:
+        raise ValueError(
+            "Piyasa genişliği için eksik sütunlar: " + ", ".join(sorted(missing))
+        )
+
+    result = panel.copy().reset_index(drop=True)
+    result["_Breadth_Market"] = np.where(
+        result["Ticker"].astype(str).str.upper().str.endswith(".IS"), "bist", "us"
+    )
+    group_positions = result.groupby(
+        ["Prediction_Date", "_Breadth_Market"], sort=False
+    ).indices.values()
+
+    for window in (1, 5):
+        returns = pd.to_numeric(result[f"Return_{window}d"], errors="coerce")
+        breadth = np.zeros(len(result), dtype=float)
+        peer_median = np.zeros(len(result), dtype=float)
+        peer_iqr = np.zeros(len(result), dtype=float)
+        values = returns.to_numpy(dtype=float)
+
+        for positions in group_positions:
+            positions = np.asarray(positions, dtype=int)
+            group_values = values[positions]
+            for local_position, row_position in enumerate(positions):
+                peer_values = np.delete(group_values, local_position)
+                peer_values = peer_values[np.isfinite(peer_values)]
+                if len(peer_values) < minimum_peers:
+                    continue
+                breadth[row_position] = float(np.mean(peer_values > 0.0))
+                peer_median[row_position] = float(np.median(peer_values))
+                quartiles = np.quantile(peer_values, [0.25, 0.75])
+                peer_iqr[row_position] = float(quartiles[1] - quartiles[0])
+
+        result[f"Peer_Up_Breadth_{window}d"] = breadth
+        result[f"Peer_Median_Return_{window}d"] = peer_median
+        result[f"Peer_Return_IQR_{window}d"] = peer_iqr
+
+    return result.drop(columns=["_Breadth_Market"])
 
 
 def parse_args():
@@ -552,6 +613,7 @@ def run_unseen_ticker_benchmark(
 ):
     if panel.empty:
         raise RuntimeError(f"{horizon} seanslık panel boş.")
+    panel = add_cross_sectional_breadth_features(panel)
     base_features = [feature for feature in BASE_FEATURES if feature in panel.columns]
     extended_features = base_features + [
         feature for feature in EXTENDED_FEATURES if feature in panel.columns
@@ -559,6 +621,10 @@ def run_unseen_ticker_benchmark(
     feature_sets = [
         ("base", base_features),
         ("extended", extended_features),
+        (
+            "extended_breadth",
+            extended_features + list(CROSS_SECTIONAL_BREADTH_FEATURES),
+        ),
     ]
     if all(feature in panel.columns for feature in BIST_BANK_PEER_FEATURES):
         feature_sets.append((
@@ -664,6 +730,7 @@ def run_unseen_ticker_benchmark(
                     suffix = {
                         "base": "_pooled_unseen_ticker",
                         "extended": "_extended_pooled_unseen_ticker",
+                        "extended_breadth": "_extended_breadth_pooled_unseen_ticker",
                         "extended_sector": "_extended_sector_pooled_unseen_ticker",
                     }[feature_tag]
                     prediction_sets[model_name + suffix] = (

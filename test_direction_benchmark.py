@@ -19,7 +19,9 @@ from benchmark_direction_panel import (
     BASE_FEATURES,
     EXTENDED_FEATURES,
     BIST_BANK_PEER_FEATURES,
+    CROSS_SECTIONAL_BREADTH_FEATURES,
     add_bist_bank_peer_features,
+    add_cross_sectional_breadth_features,
     add_extended_direction_features,
     decision_threshold_type,
     filter_market_panel,
@@ -403,6 +405,63 @@ class TestUnseenTickerSplits(unittest.TestCase):
                 original_features.loc[future_start - 1, feature],
                 changed_features.loc[future_start - 1, feature],
             )
+
+    def test_cross_sectional_breadth_excludes_target_ticker_and_separates_markets(self):
+        panel = pd.DataFrame({
+            "Prediction_Date": pd.to_datetime(["2025-01-02"] * 6),
+            "Ticker": ["A.IS", "B.IS", "C.IS", "AAPL", "MSFT", "NVDA"],
+            "Return_1d": [0.50, -0.20, 0.10, 0.90, -0.01, -0.02],
+            "Return_5d": [0.40, -0.10, 0.20, 0.80, -0.03, -0.01],
+        })
+
+        features = add_cross_sectional_breadth_features(
+            panel, minimum_peers=2
+        ).set_index("Ticker")
+
+        self.assertAlmostEqual(features.loc["A.IS", "Peer_Up_Breadth_1d"], 0.5)
+        self.assertAlmostEqual(features.loc["A.IS", "Peer_Median_Return_1d"], -0.05)
+        self.assertAlmostEqual(features.loc["A.IS", "Peer_Return_IQR_1d"], 0.15)
+        self.assertAlmostEqual(features.loc["B.IS", "Peer_Up_Breadth_1d"], 1.0)
+        self.assertAlmostEqual(features.loc["AAPL", "Peer_Up_Breadth_1d"], 0.0)
+        self.assertAlmostEqual(features.loc["AAPL", "Peer_Median_Return_1d"], -0.015)
+        self.assertEqual(len(CROSS_SECTIONAL_BREADTH_FEATURES), 6)
+
+    def test_cross_sectional_breadth_does_not_use_future_dates(self):
+        panel = pd.DataFrame({
+            "Prediction_Date": pd.to_datetime([
+                "2025-01-02", "2025-01-02", "2025-01-02",
+                "2025-01-03", "2025-01-03", "2025-01-03",
+            ]),
+            "Ticker": ["A.IS", "B.IS", "C.IS"] * 2,
+            "Return_1d": [0.02, -0.01, 0.03, 0.04, 0.05, 0.06],
+            "Return_5d": [0.10, -0.02, 0.20, 0.40, 0.50, 0.60],
+        })
+        future_changed = panel.copy()
+        future_mask = future_changed["Prediction_Date"] > pd.Timestamp("2025-01-02")
+        future_changed.loc[future_mask, ["Return_1d", "Return_5d"]] = -10.0
+
+        original = add_cross_sectional_breadth_features(panel, minimum_peers=2)
+        changed = add_cross_sectional_breadth_features(
+            future_changed, minimum_peers=2
+        )
+        first_day = original["Prediction_Date"] == pd.Timestamp("2025-01-02")
+        for feature in CROSS_SECTIONAL_BREADTH_FEATURES:
+            np.testing.assert_allclose(
+                original.loc[first_day, feature].to_numpy(),
+                changed.loc[first_day, feature].to_numpy(),
+            )
+
+    def test_cross_sectional_breadth_uses_neutral_fallback_with_too_few_peers(self):
+        panel = pd.DataFrame({
+            "Prediction_Date": pd.to_datetime(["2025-01-02", "2025-01-02"]),
+            "Ticker": ["A.IS", "B.IS"],
+            "Return_1d": [0.04, -0.02],
+            "Return_5d": [0.10, -0.03],
+        })
+
+        features = add_cross_sectional_breadth_features(panel)
+        self.assertFalse(features[list(CROSS_SECTIONAL_BREADTH_FEATURES)].isna().any().any())
+        self.assertTrue((features[list(CROSS_SECTIONAL_BREADTH_FEATURES)] == 0.0).all().all())
 
     def test_bank_peer_returns_exclude_the_current_bank_ticker(self):
         panel = pd.DataFrame({
