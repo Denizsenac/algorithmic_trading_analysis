@@ -301,7 +301,7 @@ For local setup, put the key in the ignored `.env` file (never commit the key):
 
 ```text
 GEMINI_API_KEY=your_key_here
-LLM_MODEL=gemini-3.7-flash
+LLM_MODEL=gemini-3.5-flash-lite
 LLM_REQUEST_TIMEOUT_MS=30000
 ```
 

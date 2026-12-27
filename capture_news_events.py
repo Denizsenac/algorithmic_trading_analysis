@@ -173,7 +173,7 @@ def capture_events(
                 "direction": analysis.get("direction", "unclear"),
                 "severity": analysis.get("severity", 0),
                 "classification_confidence": analysis.get("classification_confidence", 0),
-                "model": os.getenv("LLM_MODEL", "gemini-3.7-flash"),
+                "model": os.getenv("LLM_MODEL", "gemini-3.5-flash-lite"),
                 "prompt_version": "event-extraction-v2",
                 "classification_status": "classified",
                 "classification_error_type": "",

@@ -77,7 +77,7 @@ def analyze_news_event(text: str, model_name: str | None = None) -> dict[str, An
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY .env dosyasında tanımlı değil.")
 
-    model = model_name or os.getenv("LLM_MODEL", "gemini-3.7-flash")
+    model = model_name or os.getenv("LLM_MODEL", "gemini-3.5-flash-lite")
     prompt = f"""Analyze the following news text as an event extraction task.
 Return only the requested structured fields.
 
