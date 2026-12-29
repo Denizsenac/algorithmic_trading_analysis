@@ -39,9 +39,9 @@ Başlıklarının en az %95'i sınıflanmış 43 ticker'lık altkümede de XGBoo
 
 ## Çıktılar
 
-- `direction_news_60_summary.csv`: piyasa, ufuk, model ve özellik seti bazlı özet.
-- `direction_news_60_feature_delta.csv`: haberli-habersiz metrik farkları.
-- `direction_news_60_news_coverage_summary.csv`: en az %95 sınıflama kapsamındaki ticker özeti.
-- `direction_news_60_ticker_summary.csv`: ticker bazlı metrikler.
-- `direction_news_60_ticker_coverage.csv`: ticker başına başlık ve RSS kapsamı.
+- `results/direction_news_60/direction_news_60_summary.csv`: piyasa, ufuk, model ve özellik seti bazlı özet.
+- `results/direction_news_60/direction_news_60_feature_delta.csv`: haberli-habersiz metrik farkları.
+- `results/direction_news_60/direction_news_60_news_coverage_summary.csv`: en az %95 sınıflama kapsamındaki ticker özeti.
+- `results/direction_news_60/direction_news_60_ticker_summary.csv`: ticker bazlı metrikler.
+- `results/direction_news_60/direction_news_60_ticker_coverage.csv`: ticker başına başlık ve RSS kapsamı.
 - `direction_news_60_oof.csv`: her walk-forward tahmin satırı. 80 MB olduğu için yerel çalışma alanında tutuluyor; küçük özet dosyaları raporla birlikte sürümlenebilir.
