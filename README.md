@@ -2,7 +2,6 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.11%20%7C%203.12%20%7C%203.14-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python Version" />
-  <img src="https://img.shields.io/badge/Streamlit-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white" alt="Streamlit" />
   <img src="https://img.shields.io/badge/Plotly-3F4F75?style=for-the-badge&logo=plotly&logoColor=white" alt="Plotly" />
   <img src="https://img.shields.io/badge/scikit--learn-F7931E?style=for-the-badge&logo=scikitlearn&logoColor=white" alt="Scikit-Learn" />
   <img src="https://img.shields.io/badge/GitHub_Actions-CI_Passed-2088FF?style=for-the-badge&logo=githubactions&logoColor=white" alt="CI" />
@@ -44,10 +43,7 @@ In modern algorithmic trading, relying exclusively on technical indicators leads
 ## ⚡ Key Features
 
 - **🌐 Universal Ticker Resolution:** Smart fuzzy search supporting company names (e.g., `Turkish Airlines`, `Apple`, `NVIDIA`) and ticker symbols (`THYAO.IS`, `AAPL`, `NVDA`, `TSLA`).
-- **🎨 Layered Modern Fintech UI (Streamlit & Plotly):**
-  - **Layer 1 (Gateway & Onboarding):** High-contrast regulatory disclaimer, module previews, and instant access.
-  - **Layer 2 (Search & Launchpad):** Clean search interface with one-click popular BIST 30 and US tech chip shortcuts. No unwanted automatic requests.
-  - **Layer 3 (Live Terminal):** Interactive Plotly candlestick charts with volume bars, technical overlays, trade markers, backtest performance KPIs, and feature-weight transparency.
+- **📱 Unified mobile-first research app:** Search by company or ticker to open technical indicators, AI forecast, strategy backtest, trade history, headlines and sentiment in the same app as your personal portfolio.
 - **🛡️ Sentiment Guard Algorithm:** Excludes the sentiment feature from model training when news observations are sparse, reducing the chance of fitting noise.
 - **⚡ Resilient Google News RSS Fallback:** Zero-configuration, zero-API-key fallback ensuring uninterrupted sentiment analysis even when third-party services are throttled. News is conservatively assigned to the next available market session to avoid same-day close leakage.
 - **🧪 Offline CI Test Suite:** A network-independent test suite checks core data, signal, backtest, and prediction flows in GitHub Actions CI across Python 3.11 and 3.12.
@@ -81,7 +77,9 @@ $$\text{Stop Level}_t = \max(\text{Stop Level}_{t-1}, \; \text{Peak Price} - [\t
 
 ```text
 algorithmic_trading_analysis/
-├── app.py                 # Interactive Streamlit terminal & visualization dashboard
+├── mobile_app.py          # FastAPI market, news and research API
+├── mobile/                # Installable mobile web app and Android APK wrapper
+├── results/               # Tracked benchmark and event CSV outputs
 ├── main.py                # Command-line interface for headless quantitative execution
 ├── Backtester.py          # Trade simulator with ATR Trailing Stop, Win Rate, and Max Drawdown
 ├── strategy_engine.py     # Hybrid signal generator (Dual-EMA, SMA20, RSI, Sentiment)
@@ -114,7 +112,7 @@ Run the mobile app and API from the project root:
 python mobile_app.py
 ```
 
-Open `http://localhost:8000` on the computer for local development. To install on a phone, deploy the app behind HTTPS and open that HTTPS address on the phone; secure HTTPS is required by mobile browsers for PWA installation and notifications. Price and headline checks run while the app is open; background push notifications need a hosted deployment with push credentials. The older QuantAI research and backtesting terminal remains available separately at `http://localhost:8501` by running `streamlit run app.py`.
+Open `http://localhost:8000` on the computer for local development. The Home and Research sections use one search flow for ticker analysis and personal tracking. The Android APK connects to this API over the same Wi-Fi network; its first screen asks for the computer's IPv4 address. The computer must stay on while the APK uses quotes, news and research.
 
 The installable app files live in `mobile/`; the small FastAPI market-data service is `mobile_app.py`.
 
@@ -157,11 +155,11 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-### 4. Launch the Web Trading Terminal (Streamlit)
+### 4. Launch QuantAI Pocket
 ```bash
-streamlit run app.py
+python mobile_app.py
 ```
-Your browser will automatically open **`http://localhost:8501`**.
+Open **`http://localhost:8000`** in a browser.
 
 ### 5. Run in Console Mode (Optional)
 ```bash
@@ -373,10 +371,10 @@ The 1-session/5-session and absolute/excess target matrix has been run on 57 eli
 
 ## 🗺️ Development Roadmap
 
-- [x] **Step 1: Web Interface & Dashboard (Streamlit):** Multi-layered fintech UI, dynamic Plotly charts, customizable risk parameters, and SPK-compliant disclaimer. *(Completed)*
+- [x] **Step 1: Unified mobile research and portfolio interface:** Watchlists, portfolio entries, market search, forecasts, backtests and news in one app. *(Completed)*
 - [x] **Step 2: Advanced ML Engine (XGBoost):** Conservative gradient-boosted trees, chronological parameter selection and walk-forward metrics, Ridge fallback, and model-specific feature importance. Small data sets continue with Ridge.
 - [ ] **Step 3: Neural Sentiment & RAG (LLM):** Replace lexicon-based VADER scoring with a local vector database and Large Language Model (RAG) assessing nuanced geopolitical and market impact.
-- [ ] **Step 4: Cloud Deployment & Alerts:** One-click deployment to Streamlit Community Cloud / Railway and instant signal delivery via Telegram webhook bots.
+- [ ] **Step 4: Cloud Deployment & Alerts:** HTTPS backend hosting and background push notification delivery.
 
 ---
 
