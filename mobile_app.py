@@ -51,6 +51,22 @@ async def quote(symbol: str):
         raise HTTPException(502, f"Quote unavailable for {ticker}") from exc
 
 
+@app.get("/api/history/{symbol}")
+async def price_history(symbol: str, start: str | None = None):
+    ticker = symbol.upper().strip()
+    if not ticker or len(ticker) > 20:
+        raise HTTPException(400, "Invalid ticker")
+    try:
+        history = await asyncio.to_thread(yf.Ticker(ticker).history, period="1y" if not start else None, start=start, interval="1d")
+        if history.empty:
+            raise HTTPException(404, "No price history found")
+        return {"symbol": ticker, "history": [{"date": pd.Timestamp(date).strftime("%Y-%m-%d"), "Close": float(row["Close"])} for date, row in history.iterrows()]}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, "Price history is temporarily unavailable") from exc
+
+
 @app.get("/api/news/{symbol}")
 async def news(symbol: str):
     ticker = symbol.upper().strip()

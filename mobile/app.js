@@ -1,7 +1,7 @@
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
 const load = () => { try { return JSON.parse(localStorage.getItem('quantai-assets') || '[]'); } catch { return []; } };
-let assets = load().map(asset => ({ ...asset, market: asset.market || (asset.symbol.endsWith('.IS') ? 'BIST' : 'US'), currency: asset.currency || (asset.symbol.endsWith('.IS') ? 'TRY' : 'USD'), positionMode: asset.positionMode || (Number(asset.invested) > 0 ? 'manual' : 'shares') })), quotes = {}, editing = null, seenNews = JSON.parse(localStorage.getItem('quantai-seen-news') || '{}'), pollBusy = false;
+let assets = load().map(asset => ({ ...asset, market: asset.market || (asset.symbol.endsWith('.IS') ? 'BIST' : 'US'), currency: asset.currency || (asset.symbol.endsWith('.IS') ? 'TRY' : 'USD'), positionMode: asset.positionMode || (Number(asset.invested) > 0 ? 'manual' : 'shares') })), quotes = {}, editing = null, detailTicker = null, seenNews = JSON.parse(localStorage.getItem('quantai-seen-news') || '{}'), pollBusy = false;
 const save = () => localStorage.setItem('quantai-assets', JSON.stringify(assets));
 const money = (value, currency = 'USD') => new Intl.NumberFormat('en-US', { style: 'currency', currency, maximumFractionDigits: 2 }).format(Number(value) || 0);
 const pnlValue = asset => (asset.pnlDirection === 'loss' ? -1 : 1) * (asset.pnlMode === 'percent' ? (Number(asset.invested || 0) * Number(asset.pnlInput || 0) / 100) : Number(asset.pnlInput || 0));
@@ -32,8 +32,9 @@ function render() {
     const quote = quotes[asset.symbol], change = quote?.change_pct ?? 0, card = document.createElement('article');
     card.className = 'asset-card';
     const sinceAdded = quote && Number(asset.addedPrice) > 0 ? quote.price - asset.addedPrice : null, sincePct = sinceAdded !== null ? sinceAdded / asset.addedPrice * 100 : null;
-    card.innerHTML = `<div class="asset-top"><div class="ticker-icon">${esc(asset.symbol.replace('.IS', '').slice(0, 2))}</div><div><div class="asset-symbol">${esc(asset.symbol)}</div><div class="asset-name">${asset.market === 'BIST' ? 'Borsa Istanbul' : 'United States'} · ${asset.invested ? `${money(asset.invested, asset.currency)} invested` : 'Tap to manage asset'}</div></div></div><div class="quote"><strong>${quote ? money(quote.price, asset.currency) : '—'}</strong><small class="${change >= 0 ? 'positive' : 'negative'}">${quote ? `${change >= 0 ? '+' : ''}${change.toFixed(2)}% today` : 'Loading quote'}</small><small class="since-added ${sinceAdded >= 0 ? 'positive' : 'negative'}">${sinceAdded === null ? 'Since added: starting now' : `Since added: ${sinceAdded >= 0 ? '+' : ''}${money(sinceAdded, asset.currency)} (${sincePct >= 0 ? '+' : ''}${sincePct.toFixed(2)}%)`}</small></div>`;
-    card.onclick = () => openEdit(asset.symbol); list.append(card);
+    const recorded = position(asset);
+    card.innerHTML = `<div class="asset-top"><div class="ticker-icon">${esc(asset.symbol.replace('.IS', '').slice(0, 2))}</div><div><div class="asset-symbol">${esc(asset.symbol)}</div><div class="asset-name">${asset.market === 'BIST' ? 'Borsa Istanbul' : 'United States'} · ${recorded ? `Invested ${money(recorded.cost, asset.currency)}` : 'Watchlist only'}</div></div></div><div class="quote"><strong>${quote ? money(quote.price, asset.currency) : '—'}</strong><small class="${change >= 0 ? 'positive' : 'negative'}">${quote ? `${change >= 0 ? '+' : ''}${change.toFixed(2)}% today` : 'Loading quote'}</small><small class="since-added ${sinceAdded >= 0 ? 'positive' : 'negative'}">${sinceAdded === null ? 'Since added: starting now' : `Since added: ${sinceAdded >= 0 ? '+' : ''}${money(sinceAdded, asset.currency)} (${sincePct >= 0 ? '+' : ''}${sincePct.toFixed(2)}%)`}</small><button class="details-button">Details ↗</button></div>`;
+    card.onclick = () => openAssetDetails(asset.symbol); card.querySelector('.details-button').onclick = event => { event.stopPropagation(); openAssetDetails(asset.symbol); }; list.append(card);
   });
   const positions = assets.map(asset => ({ asset, detail: position(asset) })).filter(item => item.detail);
   const currencies = [...new Set(positions.map(item => item.asset.currency))];
@@ -53,9 +54,9 @@ function render() {
 }
 function renderPortfolio() {
   const el = $('#portfolioList'), positions = assets.map(asset => ({ asset, detail: position(asset) })).filter(item => item.detail);
-  el.innerHTML = positions.length ? '' : '<div class="empty"><h3>No positions added</h3><p>Tap a watchlist asset and enter shares and average cost, or total invested amount and P/L.</p><button class="primary-button" onclick="page(\'home\')">Go to my assets</button></div>';
+  el.innerHTML = positions.length ? '' : '<div class="empty"><h3>No positions added</h3><p>Open a watchlist asset and record a new addition, profit or loss.</p><button class="primary-button" onclick="page(\'home\')">Go to my assets</button></div>';
   positions.forEach(({ asset, detail }) => {
-    const sign = detail.pnl >= 0 ? '+' : '', card = document.createElement('article'); card.className = 'asset-card'; card.onclick = () => openEdit(asset.symbol);
+    const sign = detail.pnl >= 0 ? '+' : '', card = document.createElement('article'); card.className = 'asset-card'; card.onclick = () => openAssetDetails(asset.symbol);
     card.innerHTML = `<div class="asset-top"><div class="ticker-icon">${esc(asset.symbol.replace('.IS', '').slice(0, 2))}</div><div><div class="asset-symbol">${esc(asset.symbol)} <span class="market-tag">${asset.market === 'BIST' ? 'BIST' : 'US'}</span></div><div class="asset-name">Invested ${money(detail.cost, asset.currency)} · ${detail.percent >= 0 ? '+' : ''}${detail.percent.toFixed(2)}%</div></div></div><div class="quote"><strong>${money(detail.value, asset.currency)}</strong><small class="${detail.pnl >= 0 ? 'positive' : 'negative'}">${sign}${money(detail.pnl, asset.currency)} P&amp;L</small></div>`;
     el.append(card);
   });
@@ -93,6 +94,19 @@ function historyChart(history) {
   const points = values.map((value, index) => `${(index / (values.length - 1) * 580 + 10).toFixed(1)},${(160 - (value - low) / range * 140).toFixed(1)}`).join(' ');
   return `<div class="research-chart"><svg viewBox="0 0 600 180" role="img" aria-label="${values.length}-session closing price chart"><polyline points="${points}" fill="none" stroke="#52e0ad" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg><div><span>${esc(history[0].date)}</span><span>${esc(history.at(-1).date)}</span></div></div>`;
 }
+async function openAssetDetails(symbol) {
+  detailTicker = symbol; page('assetDetail'); $('#assetDetailContent').innerHTML = '<div class="empty"><h3>Loading asset details…</h3></div>';
+  const asset = assets.find(item => item.symbol === symbol); if (!asset) return;
+  const quote = await getQuote(symbol);
+  if (quote && !(Number(asset.addedPrice) > 0)) { asset.addedPrice = quote.price; asset.addedAt = new Date().toISOString(); save(); }
+  let history = [];
+  try { const response = await fetch(`/api/history/${encodeURIComponent(symbol)}?start=${encodeURIComponent((asset.addedAt || new Date().toISOString()).slice(0, 10))}`); if (response.ok) history = (await response.json()).history || []; } catch { }
+  const current = position(asset), delta = quote && Number(asset.addedPrice) > 0 ? quote.price - asset.addedPrice : 0, deltaPct = Number(asset.addedPrice) > 0 ? delta / asset.addedPrice * 100 : 0;
+  const entries = (asset.entries || []).slice().reverse();
+  $('#assetDetailContent').innerHTML = `<div class="research-header"><div><span class="eyebrow">${asset.market === 'BIST' ? 'BORSA ISTANBUL' : 'UNITED STATES'} · ${esc(asset.addedAt ? asset.addedAt.slice(0, 10) : 'TRACKING')}</span><h2>${esc(symbol)}</h2></div><strong>${quote ? money(quote.price, asset.currency) : '—'}</strong></div><div class="research-kpis"><article><span>Price change since added</span><b class="${delta >= 0 ? 'positive' : 'negative'}">${quote ? `${delta >= 0 ? '+' : ''}${money(delta, asset.currency)} · ${deltaPct >= 0 ? '+' : ''}${deltaPct.toFixed(2)}%` : 'Price unavailable'}</b></article><article><span>Recorded total profit / loss</span><b class="${(current?.pnl || 0) >= 0 ? 'positive' : 'negative'}">${current ? `${current.pnl >= 0 ? '+' : ''}${money(current.pnl, asset.currency)}` : money(0, asset.currency)}</b></article></div><article class="research-card"><h3>Price since added</h3>${history.length ? historyChart(history) : '<p>Price history could not be loaded for this date range.</p>'}<p class="muted">This chart shows the ticker price. Recorded additions, profits and losses are listed separately below.</p></article><article class="research-card"><div class="detail-actions"><h3>Position entries</h3><button class="text-button" id="editDetailAsset">＋ Add entry</button></div><div class="trade-list">${entries.length ? entries.map(entry => `<div><span>${esc(entry.date ? entry.date.slice(0, 10) : '')} · ${entry.type === 'addition' ? 'New addition' : entry.type === 'profit' ? 'Profit' : 'Loss'}</span><b class="${entry.type === 'loss' ? 'negative' : 'positive'}">${entry.type === 'loss' ? '−' : '+'}${money(entry.amount, asset.currency)}</b></div>`).join('') : '<small class="muted">No amounts recorded yet.</small>'}</div>${current ? `<p class="detail-total">Invested ${money(current.cost, asset.currency)} · Current value ${money(current.value, asset.currency)}</p>` : ''}</article>`;
+  $('#editDetailAsset').onclick = () => openEdit(symbol);
+}
+$('#detailBack').onclick = () => page('home');
 function renderResearch(data) {
   const currency = data.currency, bt = data.backtest || {}, prediction = data.prediction || {}, validation = prediction.validation || {};
   const importance = Object.entries(prediction.feature_importance || {}).sort((a, b) => Math.abs(Number(b[1])) - Math.abs(Number(a[1]))).slice(0, 8);
@@ -148,7 +162,7 @@ $('#assetForm').onsubmit = async event => {
   const amount = Number($('#entryAmount').value) || 0; if (amount > 0) asset.entries.push({ type: $('#entryType').value, amount, date: new Date().toISOString() });
   if (editing && editing !== symbol) assets = assets.filter(item => item.symbol !== editing);
   const index = assets.findIndex(item => item.symbol === symbol); if (index >= 0) assets[index] = asset; else assets.push(asset);
-  save(); $('#assetDialog').close(); render(); refresh(); fetchNews(symbol, ''); toast(`${symbol} saved to your list`);
+  save(); $('#assetDialog').close(); render(); refresh(); fetchNews(symbol, ''); toast(`${symbol} saved to your list`); if (detailTicker === symbol) openAssetDetails(symbol);
 };
 $('#removeAsset').onclick = () => { assets = assets.filter(asset => asset.symbol !== editing); save(); $('#assetDialog').close(); render(); toast('Asset removed'); };
 $('#saveBudget').onclick = () => { localStorage.setItem('quantai-budget', JSON.stringify({ amount: Number($('#budget').value) || 0, currency: $('#currency').value })); $('#budgetStatus').textContent = 'Budget saved on this device.'; render(); toast('Budget saved'); };
