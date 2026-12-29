@@ -118,6 +118,16 @@ Open `http://localhost:8000` on the computer for local development. To install o
 
 The installable app files live in `mobile/`; the small FastAPI market-data service is `mobile_app.py`.
 
+### Android APK
+
+The Android wrapper is in `mobile/android/`. Pushes that change the Android or mobile app files build a debug APK in GitHub Actions. Download the `quantai-pocket-apk` artifact from the **Build Android APK** workflow run.
+
+The APK connects to the FastAPI service running on your computer. Start it with `python mobile_app.py`, keep the phone and computer on the same Wi-Fi, find the computer's IPv4 address with `ipconfig`, then enter `http://<computer-ip>:8000` when the APK opens. Allow Python through Windows Firewall if prompted. The computer must remain on while the phone app fetches quotes and news.
+
+### Research outputs
+
+Benchmark CSVs are kept under `results/direction/`, `results/models/`, and `results/news/`. They are versioned with the repository and are not ignored by Git.
+
 ## 🚀 Installation & Quickstart
 
 ### Prerequisites
