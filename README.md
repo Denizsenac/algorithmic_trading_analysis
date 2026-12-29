@@ -106,7 +106,7 @@ algorithmic_trading_analysis/
 
 ## 📱 QuantAI Pocket (installable mobile app)
 
-The default experience is a lightweight, English-language progressive web app for a personal stock and fund watchlist. Each asset can be marked as a BIST or US listing and use TRY or USD. Record a position by entering an amount and choosing whether it is a new addition, profit, or loss. It also includes an investment budget, price alerts, watchlist and market headlines, and browser notifications while the app is open. Watchlist and portfolio settings stay in the browser on that device. Market quotes and headlines use Yahoo Finance and may be delayed.
+The default experience is a lightweight, English-language progressive web app for a personal stock and fund watchlist. Each asset can be marked as a BIST or US listing and use TRY or USD. Record a position by entering an amount and choosing whether it is a new addition, profit, or loss. Asset cards show price change since the asset was added. It also includes an investment budget, price alerts, watchlist and market headlines, and browser notifications while the app is open. Watchlist and portfolio settings stay in the browser on that device. Market quotes and headlines use Yahoo Finance and may be delayed.
 
 Run the mobile app and API from the project root:
 

@@ -31,7 +31,8 @@ function render() {
   assets.forEach(asset => {
     const quote = quotes[asset.symbol], change = quote?.change_pct ?? 0, card = document.createElement('article');
     card.className = 'asset-card';
-    card.innerHTML = `<div class="asset-top"><div class="ticker-icon">${esc(asset.symbol.replace('.IS', '').slice(0, 2))}</div><div><div class="asset-symbol">${esc(asset.symbol)}</div><div class="asset-name">${asset.market === 'BIST' ? 'Borsa Istanbul' : 'United States'} · ${asset.shares ? `${asset.shares} shares · ` : ''}${asset.invested ? `${money(asset.invested, asset.currency)} invested` : 'Tap to manage asset'}</div></div></div><div class="quote"><strong>${quote ? money(quote.price, asset.currency) : '—'}</strong><small class="${change >= 0 ? 'positive' : 'negative'}">${quote ? `${change >= 0 ? '+' : ''}${change.toFixed(2)}%` : 'Loading quote'}</small></div>`;
+    const sinceAdded = quote && Number(asset.addedPrice) > 0 ? quote.price - asset.addedPrice : null, sincePct = sinceAdded !== null ? sinceAdded / asset.addedPrice * 100 : null;
+    card.innerHTML = `<div class="asset-top"><div class="ticker-icon">${esc(asset.symbol.replace('.IS', '').slice(0, 2))}</div><div><div class="asset-symbol">${esc(asset.symbol)}</div><div class="asset-name">${asset.market === 'BIST' ? 'Borsa Istanbul' : 'United States'} · ${asset.invested ? `${money(asset.invested, asset.currency)} invested` : 'Tap to manage asset'}</div></div></div><div class="quote"><strong>${quote ? money(quote.price, asset.currency) : '—'}</strong><small class="${change >= 0 ? 'positive' : 'negative'}">${quote ? `${change >= 0 ? '+' : ''}${change.toFixed(2)}% today` : 'Loading quote'}</small><small class="since-added ${sinceAdded >= 0 ? 'positive' : 'negative'}">${sinceAdded === null ? 'Since added: starting now' : `Since added: ${sinceAdded >= 0 ? '+' : ''}${money(sinceAdded, asset.currency)} (${sincePct >= 0 ? '+' : ''}${sincePct.toFixed(2)}%)`}</small></div>`;
     card.onclick = () => openEdit(asset.symbol); list.append(card);
   });
   const positions = assets.map(asset => ({ asset, detail: position(asset) })).filter(item => item.detail);
@@ -69,6 +70,7 @@ async function refresh() {
   if (pollBusy) return; pollBusy = true;
   await Promise.all(assets.map(async asset => {
     const old = quotes[asset.symbol], quote = await getQuote(asset.symbol); if (!quote) return;
+    if (!(Number(asset.addedPrice) > 0)) { asset.addedPrice = quote.price; asset.addedAt = new Date().toISOString(); save(); }
     if (asset.alert && ((old?.price < asset.alert && quote.price >= asset.alert) || (old?.price > asset.alert && quote.price <= asset.alert))) { notify(`${asset.symbol} reached ${money(asset.alert, asset.currency)}`); asset.lastNotice = 'Price alert triggered'; asset.alert = 0; save(); }
     if (old && asset.shares) { const delta = (quote.price / old.price - 1) * 100; if (Math.abs(delta) >= 3 && Date.now() - (asset.lastMoveAt || 0) > 3600000) { notify(`${asset.symbol} moved ${delta > 0 ? '+' : ''}${delta.toFixed(2)}%`); asset.lastMoveAt = Date.now(); save(); } }
   })); render(); pollBusy = false;
@@ -102,11 +104,14 @@ function openEdit(symbol) {
   clearPositionInputs(); const current = position(asset); $('#positionSummary').textContent = current ? `Current position: ${money(current.cost, asset.currency)} added · ${current.pnl >= 0 ? '+' : ''}${money(current.pnl, asset.currency)} profit/loss` : 'No position amount recorded yet.'; $('#alertInput').value = asset.alert || ''; $('#removeAsset').classList.remove('hidden'); $('#assetDialog').showModal();
 }
 $('#addOpen').onclick = $('#emptyAdd').onclick = openAdd;
-$('#assetForm').onsubmit = event => {
+$('#assetForm').onsubmit = async event => {
   event.preventDefault(); let ticker = $('#symbolInput').value.trim().toUpperCase().replace(/\s/g, ''); const market = $('#marketInput').value;
   ticker = ticker.replace(/\.IS$/, ''); if (!/^[A-Z0-9.^_-]{1,15}$/.test(ticker)) { toast('Enter a valid ticker symbol'); return; }
   const symbol = market === 'BIST' ? `${ticker}.IS` : ticker, old = assets.find(asset => asset.symbol === editing);
+  let baseline = old?.addedPrice;
+  if (!(Number(baseline) > 0) || (editing && editing !== symbol)) { const firstQuote = await getQuote(symbol); baseline = firstQuote?.price; }
   const asset = { ...(old || {}), symbol, market, currency: $('#assetCurrency').value, alert: Number($('#alertInput').value) || 0, name: old?.name || '' };
+  if (Number(baseline) > 0) { asset.addedPrice = Number(baseline); asset.addedAt = old?.addedAt || new Date().toISOString(); }
   if (!Array.isArray(asset.entries)) {
     const previous = old ? position(old) : null; asset.entries = previous ? [{ type: 'addition', amount: previous.cost }, ...(previous.pnl > 0 ? [{ type: 'profit', amount: previous.pnl }] : previous.pnl < 0 ? [{ type: 'loss', amount: Math.abs(previous.pnl) }] : [])] : [];
     delete asset.positionMode; delete asset.shares; delete asset.cost; delete asset.invested; delete asset.pnlMode; delete asset.pnlDirection; delete asset.pnlInput;
