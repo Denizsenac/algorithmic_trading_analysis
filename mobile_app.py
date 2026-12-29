@@ -58,6 +58,8 @@ async def price_history(symbol: str, start: str | None = None):
         raise HTTPException(400, "Invalid ticker")
     try:
         history = await asyncio.to_thread(yf.Ticker(ticker).history, period="1y" if not start else None, start=start, interval="1d")
+        if history.empty and start:
+            history = await asyncio.to_thread(yf.Ticker(ticker).history, period="1mo", interval="1d")
         if history.empty:
             raise HTTPException(404, "No price history found")
         return {"symbol": ticker, "history": [{"date": pd.Timestamp(date).strftime("%Y-%m-%d"), "Close": float(row["Close"])} for date, row in history.iterrows()]}
